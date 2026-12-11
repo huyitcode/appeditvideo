@@ -1,0 +1,18 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+  "python.terminal.activateEnvironment": true,
+  "terminal.integrated.env.windows": {
+    "VIRTUAL_ENV": "${workspaceFolder}\\.venv",
+    "RUSTUP_HOME": "${workspaceFolder}\\vendor\\rust\\rustup",
+    "CARGO_HOME": "${workspaceFolder}\\vendor\\rust\\cargo",
+    "CARGO_BUILD_JOBS": "2",
+    "FFMPEG_DIR": "${workspaceFolder}\\ffmpeg-dev",
+    "LIBCLANG_PATH": "${workspaceFolder}\\vendor\\llvm\\bin",
+    "ORT_DIR": "${workspaceFolder}\\vendor\\onnxruntime",
+    "ORT_LIB_LOCATION": "${workspaceFolder}\\vendor\\onnxruntime\\lib",
+    "ORT_PREFER_DYNAMIC_LINK": "1",
+    "INCLUDE": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\include;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\ucrt;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\shared;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\um;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\winrt",
+    "LIB": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\lib\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\ucrt\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64",
+    "PATH": "${workspaceFolder}\\.venv\\Scripts;${workspaceFolder}\\vendor\\rust\\cargo\\bin;${workspaceFolder}\\ffmpeg-dev\\bin;${workspaceFolder}\\vendor\\llvm\\bin;${workspaceFolder}\\vendor\\onnxruntime\\lib;C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64;C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin;${env:PATH}"
+  }
+}
