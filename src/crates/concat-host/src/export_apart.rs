@@ -101,7 +101,8 @@ impl Step {
 }
 
 /// Every stage the window says in its own words.
-const STAGES: [&str; 4] = [
+const STAGES: [&str; 5] = [
+    "preparing",
     "rendering",
     concat_export::RENDERING_IN_SOFTWARE,
     "mixing audio",
@@ -240,7 +241,8 @@ impl concat_worker::Job for Export {
     /// as they begin, and on a long film and a slow CPU take minutes.
     fn quiet(last: Option<&Step>) -> Duration {
         match last.map(|step| step.stage.as_str()) {
-            Some("mixing audio" | "muxing") => Duration::from_secs(30 * 60),
+            Some("mixing audio" | "muxing") => Duration::from_secs(60 * 60),
+            Some("preparing") => Duration::from_secs(15 * 60),
             _ => Duration::from_secs(5 * 60),
         }
     }
@@ -257,8 +259,25 @@ fn render(
 ) -> Result<String, Halt> {
     let spec = order.spec().map_err(Halt::Failed)?;
     let document = order.document().map_err(Halt::Failed)?;
-    let titles = crate::titles::Titles::new(dirs);
-    let Some(titles) = titles.clips_unless(&document, order.width, order.height, cancel) else {
+    progress(Progress {
+        frame: 0,
+        total: 0,
+        stage: "preparing",
+    });
+    let titles = crate::titles::Titles::new_for_export(dirs);
+    let Some(titles) = titles.clips_unless_progress(
+        &document,
+        order.width,
+        order.height,
+        cancel,
+        &mut |done, total| {
+            progress(Progress {
+                frame: done as i64,
+                total: total as i64,
+                stage: "preparing",
+            });
+        },
+    ) else {
         return Err(Halt::Cancelled);
     };
     let titles = titles.into_iter().map(|title| title.clip).collect();

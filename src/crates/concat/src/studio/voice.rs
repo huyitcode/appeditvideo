@@ -69,29 +69,35 @@ impl Studio {
             return;
         }
         let mut next = None;
-        for (_, clip) in doc_view::items(self.doc()) {
-            let Some(voice) = clip.sound.voice.as_ref() else {
-                continue;
-            };
-            let Some(dir) = self.voice_dir(clip) else {
-                continue;
-            };
-            if Self::voice_ready(&dir) || self.voice_failed.contains(&dir) {
+        'lanes: for lane_id in doc_view::lanes(self.doc()) {
+            // Caption lanes hold text titles only, never audio clips.
+            if doc_view::lane(self.doc(), lane_id).is_some_and(|lane| lane.captions.is_some()) {
                 continue;
             }
-            let Some(media) = doc_view::media_of(self.doc(), clip) else {
-                continue;
-            };
-            if !media.has_sound {
-                continue;
+            for (_, clip) in doc_view::on_lane(self.doc(), lane_id) {
+                let Some(voice) = clip.sound.voice.as_ref() else {
+                    continue;
+                };
+                let Some(dir) = self.voice_dir(clip) else {
+                    continue;
+                };
+                if Self::voice_ready(&dir) || self.voice_failed.contains(&dir) {
+                    continue;
+                }
+                let Some(media) = doc_view::media_of(self.doc(), clip) else {
+                    continue;
+                };
+                if !media.has_sound {
+                    continue;
+                }
+                next = Some(VoiceRequest {
+                    dir,
+                    source: std::path::PathBuf::from(&media.path),
+                    stream: stream_of(clip).map(|index| index as usize),
+                    kind: voice.kind.clone(),
+                });
+                break 'lanes;
             }
-            next = Some(VoiceRequest {
-                dir,
-                source: std::path::PathBuf::from(&media.path),
-                stream: stream_of(clip).map(|index| index as usize),
-                kind: voice.kind.clone(),
-            });
-            break;
         }
         let Some(request) = next else {
             return;
@@ -195,6 +201,7 @@ impl Studio {
                         // The clips now play from the parts: the mix is
                         // handed over again, and the waveforms redrawn.
                         studio.flat = None;
+                        studio.flat_base = None;
                         studio.sync_audio();
                         studio.request_media_art();
                         studio.ensure_voices();

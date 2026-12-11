@@ -54,6 +54,8 @@ pub enum MediaMsg {
     Focused,
     /// Every visible card, for Ctrl+A while the bin has focus (#696).
     SelectAll,
+    /// Deselects all cards in the bin.
+    ClearSelection,
     Remove(i32),
     RemoveSelected,
     /// Files picked, dropped or handed over by the platform.
@@ -166,6 +168,11 @@ impl MediaBin {
                     .map(|item| item.id.clone())
                     .collect();
             }
+            MediaMsg::ClearSelection => {
+                studio.media_focused = true;
+                self.selected.clear();
+                self.anchor = None;
+            }
             MediaMsg::Remove(row) => {
                 if let Some((id, media)) = self
                     .by_row(studio.committed(), row)
@@ -233,10 +240,23 @@ impl MediaBin {
             MediaMsg::AddSelectedAtPlayhead => {
                 // Onto the timeline: the monitor goes back to it.
                 studio.close_source();
-                let media: Vec<MediaId> = cards(studio.committed())
+                // Keep the bin's current visible order (e.g. sorted by name)
+                // so episodes land sequentially in the order shown on screen.
+                let mut media: Vec<MediaId> = self
+                    .visible(studio.committed())
+                    .into_iter()
                     .filter(|item| self.selected.contains(&item.id))
                     .map(|item| item.media)
                     .collect();
+                // Include any selected items hidden by the current filter last.
+                for item in cards(studio.committed()) {
+                    if self.selected.contains(&item.id) && !media.contains(&item.media) {
+                        media.push(item.media);
+                    }
+                }
+                if media.is_empty() {
+                    return;
+                }
                 // One after another on one lane, as one step - not each at
                 // the playhead on a lane of its own, which stacked them.
                 let start = doc_view::tick(f64::from(studio.playhead.max(0.0)));
@@ -346,7 +366,7 @@ impl MediaBin {
     }
 
     /// The items the bin shows, filtered and in the chosen order.
-    fn visible<'a>(&self, doc: &'a Model) -> Vec<Card<'a>> {
+    pub fn visible<'a>(&self, doc: &'a Model) -> Vec<Card<'a>> {
         let mut visible: Vec<Card<'a>> = cards(doc)
             .filter(|item| Self::shows(self.filter, item))
             .collect();
@@ -417,6 +437,15 @@ impl MediaBin {
                     wave,
                     selected: self.selected.contains(&item.id),
                     preparing: concat_host::proxy::progress(&item.path).unwrap_or(-1.0),
+                    // The document's own index of which items name a file:
+                    // one lookup a card, however many captions there are.
+                    placed: studio
+                        .committed()
+                        .items
+                        .index()
+                        .using_media(item.media)
+                        .next()
+                        .is_some(),
                 }
             })
             .collect()

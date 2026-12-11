@@ -20,11 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use concat_core::Halt;
-use concat_doc::commands::{CaptionEdit, Command, Cue};
-use concat_doc::model::{ItemId, LaneId, Title};
+use concat_doc::commands::{CaptionEdit, Command, Cue, Edge, MIN_LEN};
+use concat_doc::model::{Content, ItemId, LaneId, SequenceId, Title};
 use concat_host::captions::{
-    CAPTION_OFFSETS, CAPTION_SIZES, CaptionRow, Heard, HeardWord, caption_rows, heard_cues,
-    place_captions,
+    CAPTION_OFFSETS, CAPTION_SIZES, Heard, HeardWord, heard_cues, place_captions,
 };
 
 use crate::doc_view::{self, Kind};
@@ -140,6 +139,44 @@ pub enum CaptionsMsg {
         /// The caret.
         caret: usize,
     },
+    /// Step the caption list pager backward (`-1`) or forward (`+1`).
+    ListPage(i32),
+    /// Jump the caption list pager to the page containing the playhead.
+    ListJumpToPlayhead,
+    /// Quick search text or 1-based line number edited in the caption list.
+    ListQueryChanged(String),
+    /// Enter pressed in the caption list quick search bar.
+    ListQuerySubmitted(String),
+    /// Jump and scroll to the currently active/selected caption (`#26918`).
+    ListJumpToActive,
+    /// Insert a new caption right after `item` on the same caption lane (`+`).
+    ListAddAfter(ItemId),
+    /// Delete a single caption row (`🗑`).
+    ListDeleteRow(ItemId),
+}
+
+/// Maximum caption rows instantiated in Slint at once, keeping 20,000+
+/// subtitle projects responsive.
+const CAPTION_PAGE_SIZE: usize = 100;
+
+/// Cached lightweight time-ordered caption index, search filter, selection
+/// and last-published UI slice so `publish_chrome` does zero O(N) work when
+/// nothing changed.
+#[derive(Default)]
+struct CaptionListCache {
+    stamp: Option<(u64, Option<SequenceId>)>,
+    entries: Vec<(concat_doc::Tick, ItemId)>,
+    query: String,
+    filter_active: bool,
+    filter_stamp: Option<(u64, Option<SequenceId>, String)>,
+    filtered: Vec<usize>,
+    selected: Vec<ItemId>,
+    anchor: Option<usize>,
+    page: usize,
+    last_timeline_selected: Option<ItemId>,
+    scroll_row: i32,
+    scroll_token: i32,
+    published: Option<(u64, Option<SequenceId>, usize, bool, String, Vec<ItemId>)>,
 }
 
 /// The clip a transcription is running over, as the finished segments
@@ -211,10 +248,9 @@ pub struct CaptionsPane {
     /// painted once, and the same card handed to every publish after, so
     /// the grid is not rebuilt each time.
     pub cards: std::cell::RefCell<std::collections::HashMap<String, crate::ui::CaptionStyleCard>>,
-    /// The captions selected in the caption list.
-    list_selected: Vec<ItemId>,
-    /// The row last clicked in it, which a Shift-click selects from.
-    list_anchor: Option<usize>,
+    /// Cached time-ordered caption index, filter, selection, page and
+    /// last published page stamp.
+    list_cache: std::cell::RefCell<CaptionListCache>,
 }
 
 impl CaptionsPane {
@@ -386,15 +422,33 @@ impl CaptionsPane {
                 toggle,
             } => self.list_click(studio, index, range, toggle),
             CaptionsMsg::ListFocused(index) => {
-                if let Some(row) = list_rows(studio).into_iter().nth(index) {
-                    studio.seek(row.start as f32);
+                let target = self.visible_entry(studio, index);
+                if let Some((vis_pos, _, start, id)) = target {
+                    {
+                        let mut cache = self.list_cache.borrow_mut();
+                        cache.selected = vec![id];
+                        cache.anchor = Some(vis_pos);
+                        cache.last_timeline_selected = Some(id);
+                    }
+                    studio.selection = vec![id.to_string()];
+                    studio.transition_selected = None;
+                    studio.seek_and_reveal(doc_view::secs(start) as f32, false);
                 }
             }
             CaptionsMsg::ListText { item, text } => {
-                if let Some(row) = list_rows(studio).into_iter().find(|row| row.id == item) {
+                let current = studio
+                    .committed()
+                    .items
+                    .get(item)
+                    .and_then(|clip| match &clip.content {
+                        Content::Title(title) => Some(title.content.as_str()),
+                        _ => None,
+                    })
+                    .map(str::to_owned);
+                if let Some(existing) = current {
                     if text.trim().is_empty() {
                         edit_captions(studio, vec![CaptionEdit::Delete { items: vec![item] }]);
-                    } else if text != row.text {
+                    } else if text != existing {
                         edit_captions(studio, vec![CaptionEdit::SetText { item, text }]);
                     }
                 }
@@ -405,13 +459,18 @@ impl CaptionsPane {
                 match_case,
                 whole_word,
             } => {
-                let count: usize = list_rows(studio)
+                let entries = self.entries_snapshot(studio);
+                let doc = studio.committed();
+                let count: usize = entries
                     .iter()
-                    .map(|row| {
-                        concat_doc::commands::caption_matches(
-                            &row.text, &find, match_case, whole_word,
-                        )
-                        .len()
+                    .filter_map(|&(_, id)| doc.items.get(id))
+                    .filter_map(|clip| match &clip.content {
+                        Content::Title(title) => Some(title.content.as_str()),
+                        _ => None,
+                    })
+                    .map(|text| {
+                        concat_doc::commands::caption_matches(text, &find, match_case, whole_word)
+                            .len()
                     })
                     .sum();
                 if count == 0 {
@@ -431,34 +490,29 @@ impl CaptionsPane {
                 studio.notify(&tf("captions.replacedCount", &[&count]), false);
             }
             CaptionsMsg::ListSplit { index, caret } => {
-                if let Some(row) = list_rows(studio).into_iter().nth(index)
-                    && let Some(word) = word_at(&row.text, caret)
-                    && word > 0
-                {
-                    edit_captions(
-                        studio,
-                        vec![CaptionEdit::Split {
-                            item: row.id,
-                            at_word: word,
-                        }],
-                    );
+                let target = self.visible_entry(studio, index).and_then(|(_, _, _, id)| {
+                    let clip = studio.committed().items.get(id)?;
+                    let Content::Title(title) = &clip.content else {
+                        return None;
+                    };
+                    let word = word_at(&title.content, caret)?;
+                    (word > 0).then_some((id, word))
+                });
+                if let Some((item, at_word)) = target {
+                    edit_captions(studio, vec![CaptionEdit::Split { item, at_word }]);
                 }
             }
             CaptionsMsg::ListMerge { caret_row } => {
-                let rows = list_rows(studio);
-                let chosen: Vec<&CaptionRow> = rows
-                    .iter()
-                    .filter(|row| self.list_selected.contains(&row.id))
-                    .collect();
+                let chosen = self.chosen(studio);
                 let edits: Vec<CaptionEdit> = match chosen.as_slice() {
                     [first, rest @ ..] if !rest.is_empty() => rest
                         .iter()
-                        .map(|_| CaptionEdit::Merge { item: first.id })
+                        .map(|_| CaptionEdit::Merge { item: *first })
                         .collect(),
-                    [only] => vec![CaptionEdit::Merge { item: only.id }],
+                    [only] => vec![CaptionEdit::Merge { item: *only }],
                     _ => caret_row
-                        .and_then(|index| rows.get(index))
-                        .map(|row| vec![CaptionEdit::Merge { item: row.id }])
+                        .and_then(|index| self.visible_entry(studio, index))
+                        .map(|(_, _, _, id)| vec![CaptionEdit::Merge { item: id }])
                         .unwrap_or_default(),
                 };
                 if !edits.is_empty() {
@@ -469,7 +523,7 @@ impl CaptionsPane {
                 let items = self.chosen(studio);
                 if !items.is_empty() {
                     edit_captions(studio, vec![CaptionEdit::Delete { items }]);
-                    self.list_selected.clear();
+                    self.list_cache.borrow_mut().selected.clear();
                 }
             }
             CaptionsMsg::ListNudge(seconds) => {
@@ -481,68 +535,662 @@ impl CaptionsPane {
                 }
             }
             CaptionsMsg::ListKeyword { index, caret } => {
-                if let Some(row) = list_rows(studio).into_iter().nth(index)
-                    && let Some(word) = word_at(&row.text, caret)
-                {
-                    let on = !row.words.get(word).is_some_and(|w| w.keyword);
-                    edit_captions(
-                        studio,
-                        vec![CaptionEdit::SetKeyword {
-                            item: row.id,
-                            word,
-                            on,
-                        }],
-                    );
+                let target = self.visible_entry(studio, index).and_then(|(_, _, _, id)| {
+                    let clip = studio.committed().items.get(id)?;
+                    let Content::Title(title) = &clip.content else {
+                        return None;
+                    };
+                    let word = word_at(&title.content, caret)?;
+                    let spans = concat_doc::model::word_spans(&title.content);
+                    let is_kw = spans
+                        .get(word)
+                        .and_then(|(_, from, _)| title.words.iter().find(|w| w.from == *from))
+                        .is_some_and(|w| w.keyword);
+                    Some((id, word, !is_kw))
+                });
+                if let Some((item, word, on)) = target {
+                    edit_captions(studio, vec![CaptionEdit::SetKeyword { item, word, on }]);
                 }
             }
+            CaptionsMsg::ListPage(delta) => {
+                self.ensure_entries(studio);
+                let mut cache = self.list_cache.borrow_mut();
+                let total = cache.visible_len();
+                let pages = total.div_ceil(CAPTION_PAGE_SIZE).max(1);
+                let current = cache.page.min(pages - 1);
+                cache.page = (current as isize + delta as isize)
+                    .clamp(0, (pages - 1) as isize) as usize;
+                cache.scroll_row = 0;
+                cache.scroll_token = cache.scroll_token.wrapping_add(1);
+            }
+            CaptionsMsg::ListJumpToPlayhead => {
+                self.ensure_entries(studio);
+                let at = doc_view::tick(f64::from(studio.playhead));
+                let mut cache = self.list_cache.borrow_mut();
+                cache.filter_active = false;
+                cache.filtered.clear();
+                cache.filter_stamp = None;
+                cache.query.clear();
+                if cache.entries.is_empty() {
+                    cache.page = 0;
+                } else {
+                    let idx = cache
+                        .entries
+                        .partition_point(|(start, _)| *start <= at)
+                        .saturating_sub(1);
+                    let (_, id) = cache.entries[idx];
+                    cache.page = idx / CAPTION_PAGE_SIZE;
+                    cache.selected = vec![id];
+                    cache.anchor = Some(idx);
+                    cache.scroll_row = (idx % CAPTION_PAGE_SIZE) as i32;
+                    cache.scroll_token = cache.scroll_token.wrapping_add(1);
+                }
+            }
+            CaptionsMsg::ListQueryChanged(query) => self.list_query(studio, query, false),
+            CaptionsMsg::ListQuerySubmitted(query) => self.list_query(studio, query, true),
+            CaptionsMsg::ListJumpToActive => self.list_jump_to_active(studio),
+            CaptionsMsg::ListAddAfter(item) => self.list_add_after(studio, item),
+            CaptionsMsg::ListDeleteRow(item) => self.list_delete_row(studio, item),
+        }
+    }
+
+    /// Ensures `list_cache.entries` (and active search filter) matches
+    /// `studio.committed()` at the current revision.
+    fn ensure_entries(&self, studio: &Studio) {
+        let doc = studio.committed();
+        let stamp = (studio.revision(), doc.view.showing);
+        let mut cache = self.list_cache.borrow_mut();
+        if cache.stamp != Some(stamp) {
+            cache.entries.clear();
+            if let Some(sequence) = doc.view.showing {
+                let lanes: Vec<LaneId> = doc
+                    .lanes
+                    .index()
+                    .of(sequence)
+                    .map(|(id, _)| id)
+                    .filter(|id| doc.lanes.get(*id).is_some_and(|l| l.captions.is_some()))
+                    .collect();
+                if lanes.len() == 1 {
+                    let lane = lanes[0];
+                    for (id, start, _) in doc.items.index().on_lane(lane) {
+                        if let Some(item) = doc.items.get(id)
+                            && matches!(item.content, Content::Title(_))
+                        {
+                            cache.entries.push((start, id));
+                        }
+                    }
+                } else if lanes.len() > 1 {
+                    let mut rows: Vec<(concat_doc::Tick, usize, ItemId)> = Vec::new();
+                    for (order, lane) in lanes.iter().enumerate() {
+                        for (id, start, _) in doc.items.index().on_lane(*lane) {
+                            if let Some(item) = doc.items.get(id)
+                                && matches!(item.content, Content::Title(_))
+                            {
+                                rows.push((start, order, id));
+                            }
+                        }
+                    }
+                    rows.sort_by_key(|&(start, order, _)| (start, order));
+                    cache
+                        .entries
+                        .extend(rows.into_iter().map(|(start, _, id)| (start, id)));
+                }
+            }
+            cache.stamp = Some(stamp);
+        }
+        if cache.filter_active {
+            let need = Some((stamp.0, stamp.1, cache.query.clone()));
+            if cache.filter_stamp != need {
+                let needle = cache.query.trim().to_lowercase();
+                let matches: Vec<usize> = cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(_, id))| {
+                        let Content::Title(title) = &doc.items.get(id)?.content else {
+                            return None;
+                        };
+                        title
+                            .content
+                            .to_lowercase()
+                            .contains(&needle)
+                            .then_some(i)
+                    })
+                    .collect();
+                cache.filtered = matches;
+                cache.filter_stamp = need;
+            }
+        }
+    }
+
+    /// Total number of captions in the active sequence (O(1) when cached).
+    pub fn entries_len(&self, studio: &Studio) -> usize {
+        self.ensure_entries(studio);
+        self.list_cache.borrow().entries.len()
+    }
+
+    fn entries_snapshot(&self, studio: &Studio) -> Vec<(concat_doc::Tick, ItemId)> {
+        self.ensure_entries(studio);
+        self.list_cache.borrow().entries.clone()
+    }
+
+    /// Resolves row `index` on the current page to `(visible_pos, global_idx, start, id)`.
+    fn visible_entry(
+        &self,
+        studio: &Studio,
+        index: usize,
+    ) -> Option<(usize, usize, concat_doc::Tick, ItemId)> {
+        self.ensure_entries(studio);
+        let cache = self.list_cache.borrow();
+        let vis_pos = cache.page_start() + index;
+        let global = cache.visible_global(vis_pos)?;
+        let &(start, id) = cache.entries.get(global)?;
+        Some((vis_pos, global, start, id))
+    }
+
+    /// Syncs the caption list selection, page and scroll position when the
+    /// user selects a caption clip directly on the timeline.
+    pub fn sync_timeline_selection(&self, studio: &Studio, selected: Option<ItemId>) {
+        self.ensure_entries(studio);
+        let mut cache = self.list_cache.borrow_mut();
+        if cache.last_timeline_selected == selected {
+            return;
+        }
+        cache.last_timeline_selected = selected;
+        let Some(id) = selected else {
+            return;
+        };
+        let Some(global) = find_global_index(&cache.entries, studio.committed(), id) else {
+            return;
+        };
+        cache.selected = vec![id];
+        if !cache.filter_active {
+            cache.anchor = Some(global);
+            cache.page = global / CAPTION_PAGE_SIZE;
+            cache.scroll_row = (global % CAPTION_PAGE_SIZE) as i32;
+            cache.scroll_token = cache.scroll_token.wrapping_add(1);
+        } else if let Some(vis_pos) = cache.filtered.iter().position(|&g| g == global) {
+            cache.anchor = Some(vis_pos);
+            cache.page = vis_pos / CAPTION_PAGE_SIZE;
+            cache.scroll_row = (vis_pos % CAPTION_PAGE_SIZE) as i32;
+            cache.scroll_token = cache.scroll_token.wrapping_add(1);
         }
     }
 
     /// The captions the list's edits act on: those selected that are still
-    /// there.
+    /// there, in time order.
     fn chosen(&self, studio: &Studio) -> Vec<ItemId> {
-        list_rows(studio)
-            .into_iter()
-            .map(|row| row.id)
-            .filter(|id| self.list_selected.contains(id))
-            .collect()
-    }
-
-    /// A row clicked: the playhead to where the caption starts, and the
-    /// selection as the keys held say.
-    fn list_click(&mut self, studio: &mut Studio, index: usize, range: bool, toggle: bool) {
-        let rows = list_rows(studio);
-        let Some(row) = rows.get(index) else {
-            return;
-        };
-        if range && let Some(anchor) = self.list_anchor.filter(|a| *a < rows.len()) {
-            let (from, to) = (anchor.min(index), anchor.max(index));
-            self.list_selected = rows[from..=to].iter().map(|row| row.id).collect();
-        } else if toggle {
-            if let Some(at) = self.list_selected.iter().position(|id| *id == row.id) {
-                self.list_selected.remove(at);
-            } else {
-                self.list_selected.push(row.id);
-            }
-            self.list_anchor = Some(index);
-        } else {
-            self.list_selected = vec![row.id];
-            self.list_anchor = Some(index);
+        self.ensure_entries(studio);
+        let cache = self.list_cache.borrow();
+        if cache.selected.is_empty() {
+            return Vec::new();
         }
-        studio.seek(row.start as f32);
+        let picked: std::collections::HashSet<ItemId> =
+            cache.selected.iter().copied().collect();
+        cache
+            .entries
+            .iter()
+            .map(|&(_, id)| id)
+            .filter(|id| picked.contains(id))
+            .collect()
     }
 
-    /// The caption list's rows as the window draws them.
-    pub fn list_data(&self, studio: &Studio) -> Vec<CaptionRowData> {
-        list_rows(studio)
+    /// A row clicked on the current page: the playhead to where the caption
+    /// starts, and the selection as the keys held say.
+    fn list_click(&mut self, studio: &mut Studio, index: usize, range: bool, toggle: bool) {
+        self.ensure_entries(studio);
+        let picked = {
+            let mut cache = self.list_cache.borrow_mut();
+            let vis_len = cache.visible_len();
+            let vis_pos = cache.page_start() + index;
+            let Some(global) = cache.visible_global(vis_pos) else {
+                return;
+            };
+            let Some(&(start, id)) = cache.entries.get(global) else {
+                return;
+            };
+            if range && let Some(anchor) = cache.anchor.filter(|a| *a < vis_len) {
+                let (from, to) = (anchor.min(vis_pos), anchor.max(vis_pos));
+                let mut ids = Vec::with_capacity(to - from + 1);
+                for pos in from..=to {
+                    if let Some(g) = cache.visible_global(pos)
+                        && let Some(&(_, item_id)) = cache.entries.get(g)
+                    {
+                        ids.push(item_id);
+                    }
+                }
+                cache.selected = ids;
+                cache.last_timeline_selected = Some(id);
+            } else if toggle {
+                if let Some(at) = cache.selected.iter().position(|other| *other == id) {
+                    cache.selected.remove(at);
+                } else {
+                    cache.selected.push(id);
+                }
+                cache.anchor = Some(vis_pos);
+                cache.last_timeline_selected = Some(id);
+            } else {
+                cache.selected = vec![id];
+                cache.anchor = Some(vis_pos);
+                cache.last_timeline_selected = Some(id);
+            }
+            (start, id, !range && !toggle)
+        };
+        if picked.2 {
+            studio.selection = vec![picked.1.to_string()];
+            studio.transition_selected = None;
+        }
+        studio.seek_and_reveal(doc_view::secs(picked.0) as f32, false);
+    }
+
+    /// Filters by text or jumps directly to a 1-based caption line number.
+    fn list_query(&mut self, studio: &mut Studio, query: String, submitted: bool) {
+        self.ensure_entries(studio);
+        let trimmed = query.trim().to_owned();
+        let jump_target: Option<(concat_doc::Tick, ItemId)> = {
+            let mut cache = self.list_cache.borrow_mut();
+            let total = cache.entries.len();
+            cache.query = query.clone();
+            let line_num = trimmed
+                .strip_prefix('#')
+                .unwrap_or(&trimmed)
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1 && n <= total);
+            if trimmed.is_empty() {
+                cache.filter_active = false;
+                cache.filtered.clear();
+                cache.filter_stamp = None;
+                None
+            } else if let Some(n) = line_num {
+                cache.filter_active = false;
+                cache.filtered.clear();
+                cache.filter_stamp = None;
+                let global = n - 1;
+                let (start, id) = cache.entries[global];
+                cache.page = global / CAPTION_PAGE_SIZE;
+                cache.selected = vec![id];
+                cache.anchor = Some(global);
+                cache.last_timeline_selected = Some(id);
+                cache.scroll_row = (global % CAPTION_PAGE_SIZE) as i32;
+                cache.scroll_token = cache.scroll_token.wrapping_add(1);
+                Some((start, id))
+            } else {
+                let doc = studio.committed();
+                let needle = trimmed.to_lowercase();
+                let matches: Vec<usize> = cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(_, id))| {
+                        let Content::Title(title) = &doc.items.get(id)?.content else {
+                            return None;
+                        };
+                        title
+                            .content
+                            .to_lowercase()
+                            .contains(&needle)
+                            .then_some(i)
+                    })
+                    .collect();
+                cache.filtered = matches;
+                cache.filter_active = true;
+                cache.filter_stamp = Some((studio.revision(), doc.view.showing, query));
+                cache.page = 0;
+                cache.scroll_row = 0;
+                cache.scroll_token = cache.scroll_token.wrapping_add(1);
+                if submitted && let Some(&first_global) = cache.filtered.first() {
+                    let (start, id) = cache.entries[first_global];
+                    cache.selected = vec![id];
+                    cache.anchor = Some(0);
+                    cache.last_timeline_selected = Some(id);
+                    Some((start, id))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((start, id)) = jump_target {
+            studio.selection = vec![id.to_string()];
+            studio.transition_selected = None;
+            studio.seek_and_reveal(doc_view::secs(start) as f32, true);
+        }
+    }
+
+    /// Jumps and scrolls the list to the currently selected caption (or the
+    /// caption at the playhead), clearing any text filter so surrounding rows
+    /// are visible.
+    fn list_jump_to_active(&mut self, studio: &mut Studio) {
+        self.ensure_entries(studio);
+        let at = doc_view::tick(f64::from(studio.playhead));
+        let sole = studio
+            .sole_selection()
+            .and_then(|s| doc_view::parse::<ItemId>(&s));
+        let target = {
+            let mut cache = self.list_cache.borrow_mut();
+            if cache.entries.is_empty() {
+                return;
+            }
+            let doc = studio.committed();
+            let global = cache
+                .selected
+                .first()
+                .copied()
+                .and_then(|id| find_global_index(&cache.entries, doc, id))
+                .or_else(|| sole.and_then(|id| find_global_index(&cache.entries, doc, id)))
+                .unwrap_or_else(|| {
+                    cache
+                        .entries
+                        .partition_point(|(start, _)| *start <= at)
+                        .saturating_sub(1)
+                });
+            let (start, id) = cache.entries[global];
+            cache.filter_active = false;
+            cache.filtered.clear();
+            cache.filter_stamp = None;
+            cache.query.clear();
+            cache.page = global / CAPTION_PAGE_SIZE;
+            cache.selected = vec![id];
+            cache.anchor = Some(global);
+            cache.last_timeline_selected = Some(id);
+            cache.scroll_row = (global % CAPTION_PAGE_SIZE) as i32;
+            cache.scroll_token = cache.scroll_token.wrapping_add(1);
+            (start, id)
+        };
+        studio.selection = vec![target.1.to_string()];
+        studio.transition_selected = None;
+        studio.seek_and_reveal(doc_view::secs(target.0) as f32, true);
+    }
+
+    /// Inserts a new caption immediately after `after` on its caption lane,
+    /// using any following gap or splitting `after`'s tail when touching.
+    fn list_add_after(&mut self, studio: &mut Studio, after: ItemId) {
+        let plan = {
+            let doc = studio.committed();
+            let Some(item) = doc.items.get(after).cloned() else {
+                return;
+            };
+            let Some(look) = doc.lanes.get(item.lane).and_then(|l| l.captions.clone()) else {
+                return;
+            };
+            let end = item.start + item.len;
+            let next_start = doc
+                .items
+                .index()
+                .overlapping(item.lane, end, concat_doc::Tick::MAX)
+                .into_iter()
+                .filter(|&(other, s, _)| other != after && s >= end)
+                .map(|(_, s, _)| s)
+                .min();
+            let default_len =
+                concat_doc::TickLen::new(2 * concat_doc::TICKS_PER_SECOND).unwrap_or(MIN_LEN);
+            let words = t("captions.newCaption");
+            let gap = next_start.map(|ns| ns - end);
+            match gap {
+                None => {
+                    let cue = Cue {
+                        start: end,
+                        len: default_len,
+                        words,
+                        times: Vec::new(),
+                        heard: None,
+                    };
+                    (
+                        item.lane,
+                        end,
+                        default_len,
+                        Command::PlaceCaptions {
+                            cues: vec![cue],
+                            look,
+                            lane: Some(item.lane),
+                        },
+                    )
+                }
+                Some(g) if g >= MIN_LEN.dur() => {
+                    let len = g.min(default_len.dur()).to_len().unwrap_or(MIN_LEN);
+                    let cue = Cue {
+                        start: end,
+                        len,
+                        words,
+                        times: Vec::new(),
+                        heard: None,
+                    };
+                    (
+                        item.lane,
+                        end,
+                        len,
+                        Command::PlaceCaptions {
+                            cues: vec![cue],
+                            look,
+                            lane: Some(item.lane),
+                        },
+                    )
+                }
+                Some(_) if item.len.get() >= MIN_LEN.get() * 2 => {
+                    let first_half = item.len.get() / 2;
+                    let second_half = item.len.get() - first_half;
+                    let new_start = concat_doc::Tick::new(item.start.get() + first_half);
+                    let trim_delta = concat_doc::TickDur::new(-second_half);
+                    let new_len = concat_doc::TickLen::new(second_half).unwrap_or(MIN_LEN);
+                    let cue = Cue {
+                        start: new_start,
+                        len: new_len,
+                        words,
+                        times: Vec::new(),
+                        heard: None,
+                    };
+                    (
+                        item.lane,
+                        new_start,
+                        new_len,
+                        Command::Batch {
+                            commands: vec![
+                                Command::TrimClip {
+                                    item: after,
+                                    edge: Edge::Tail,
+                                    delta: trim_delta,
+                                    ripple: false,
+                                },
+                                Command::PlaceCaptions {
+                                    cues: vec![cue],
+                                    look,
+                                    lane: Some(item.lane),
+                                },
+                            ],
+                        },
+                    )
+                }
+                Some(_) => {
+                    let cue = Cue {
+                        start: end,
+                        len: default_len,
+                        words,
+                        times: Vec::new(),
+                        heard: None,
+                    };
+                    (
+                        item.lane,
+                        end,
+                        default_len,
+                        Command::PlaceCaptions {
+                            cues: vec![cue],
+                            look,
+                            lane: Some(item.lane),
+                        },
+                    )
+                }
+            }
+        };
+        let (lane, expected_start, expected_len, command) = plan;
+        studio.apply(command);
+        let created = studio
+            .committed()
+            .items
+            .index()
+            .overlapping(lane, expected_start, expected_start + expected_len)
             .into_iter()
-            .map(|row| CaptionRowData {
-                id: row.id.to_string().into(),
-                time: caption_time(row.start).into(),
-                text: row.text.as_str().into(),
-                selected: self.list_selected.contains(&row.id),
-            })
-            .collect()
+            .find(|&(id, _, _)| id != after)
+            .map(|(id, s, _)| (id, s));
+        if let Some((new_id, new_start)) = created {
+            self.ensure_entries(studio);
+            {
+                let mut cache = self.list_cache.borrow_mut();
+                cache.selected = vec![new_id];
+                cache.last_timeline_selected = Some(new_id);
+                if let Some(global) =
+                    find_global_index(&cache.entries, studio.committed(), new_id)
+                {
+                    if !cache.filter_active {
+                        cache.anchor = Some(global);
+                        cache.page = global / CAPTION_PAGE_SIZE;
+                        cache.scroll_row = (global % CAPTION_PAGE_SIZE) as i32;
+                        cache.scroll_token = cache.scroll_token.wrapping_add(1);
+                    }
+                }
+            }
+            studio.selection = vec![new_id.to_string()];
+            studio.transition_selected = None;
+            studio.seek_and_reveal(doc_view::secs(new_start) as f32, false);
+        }
+    }
+
+    /// Deletes a single caption row from the caption list.
+    fn list_delete_row(&mut self, studio: &mut Studio, item: ItemId) {
+        edit_captions(studio, vec![CaptionEdit::Delete { items: vec![item] }]);
+        self.list_cache
+            .borrow_mut()
+            .selected
+            .retain(|other| *other != item);
+    }
+
+    /// Header and scroll metadata for the caption list:
+    /// `(total_count, count_badge, active_badge, query, scroll_row, scroll_token)`.
+    pub fn list_header(&self, studio: &Studio) -> (usize, String, String, String, i32, i32) {
+        self.ensure_entries(studio);
+        let cache = self.list_cache.borrow();
+        let total = cache.entries.len();
+        let count_badge = if cache.filter_active {
+            tf(
+                "captions.matchedCount",
+                &[&format_count(cache.filtered.len()), &format_count(total)],
+            )
+        } else {
+            tf("captions.totalCount", &[&format_count(total)])
+        };
+        let active_badge = if total == 0 {
+            String::new()
+        } else {
+            let doc = studio.committed();
+            let at = doc_view::tick(f64::from(studio.playhead));
+            let global = cache
+                .selected
+                .first()
+                .copied()
+                .and_then(|id| find_global_index(&cache.entries, doc, id))
+                .or_else(|| {
+                    studio
+                        .sole_selection()
+                        .and_then(|s| doc_view::parse::<ItemId>(&s))
+                        .and_then(|id| find_global_index(&cache.entries, doc, id))
+                })
+                .unwrap_or_else(|| {
+                    cache
+                        .entries
+                        .partition_point(|(start, _)| *start <= at)
+                        .saturating_sub(1)
+                });
+            format!("#{}", global + 1)
+        };
+        (
+            total,
+            count_badge,
+            active_badge,
+            cache.query.clone(),
+            cache.scroll_row,
+            cache.scroll_token,
+        )
+    }
+
+    /// Pager status for the caption list: `(show_pager, has_prev, has_next, label)`.
+    pub fn list_pager(&self, studio: &Studio) -> (bool, bool, bool, String) {
+        self.ensure_entries(studio);
+        let cache = self.list_cache.borrow();
+        let total = cache.visible_len();
+        if total <= CAPTION_PAGE_SIZE {
+            return (false, false, false, String::new());
+        }
+        let pages = total.div_ceil(CAPTION_PAGE_SIZE);
+        let page = cache.page.min(pages - 1);
+        let start = page * CAPTION_PAGE_SIZE;
+        let end = (start + CAPTION_PAGE_SIZE).min(total);
+        (
+            true,
+            page > 0,
+            page + 1 < pages,
+            format!(
+                "{}–{} / {}",
+                format_count(start + 1),
+                format_count(end),
+                format_count(total)
+            ),
+        )
+    }
+
+    /// The current page of the caption list (at most [`CAPTION_PAGE_SIZE`]
+    /// rows), or `None` if Slint already holds this exact revision, page,
+    /// filter and selection.
+    pub fn list_data_if_changed(&self, studio: &Studio) -> Option<Vec<CaptionRowData>> {
+        self.ensure_entries(studio);
+        let doc = studio.committed();
+        let rev = studio.revision();
+        let showing = doc.view.showing;
+        let mut cache = self.list_cache.borrow_mut();
+        let total = cache.visible_len();
+        let pages = total.div_ceil(CAPTION_PAGE_SIZE).max(1);
+        let page = cache.page.min(pages - 1);
+        if let Some((p_rev, p_seq, p_page, p_filter, p_query, p_sel)) = cache.published.as_ref()
+            && *p_rev == rev
+            && *p_seq == showing
+            && *p_page == page
+            && *p_filter == cache.filter_active
+            && *p_query == cache.query
+            && p_sel == &cache.selected
+        {
+            return None;
+        }
+        let start = page * CAPTION_PAGE_SIZE;
+        let end = (start + CAPTION_PAGE_SIZE).min(total);
+        let selected: std::collections::HashSet<ItemId> =
+            cache.selected.iter().copied().collect();
+        let mut rows = Vec::with_capacity(end.saturating_sub(start));
+        for vis_pos in start..end {
+            let Some(global) = cache.visible_global(vis_pos) else {
+                continue;
+            };
+            let &(tick, id) = &cache.entries[global];
+            let Some(item) = doc.items.get(id) else {
+                continue;
+            };
+            let Content::Title(title) = &item.content else {
+                continue;
+            };
+            rows.push(CaptionRowData {
+                id: id.to_string().into(),
+                number: (global + 1).to_string().into(),
+                time: caption_time(tick).into(),
+                text: title.content.as_str().into(),
+                selected: selected.contains(&id),
+            });
+        }
+        cache.published = Some((
+            rev,
+            showing,
+            page,
+            cache.filter_active,
+            cache.query.clone(),
+            cache.selected.clone(),
+        ));
+        Some(rows)
     }
 
     /// A SubRip file's cues as captions where the file times them, with
@@ -565,16 +1213,24 @@ impl CaptionsPane {
         };
         let (base, scale) = caption_base(studio);
         let look = (self.look().0, self.look().1 * scale);
-        let count = cues
-            .iter()
-            .filter(|cue| !cue.text.trim().is_empty())
-            .count();
-        let commands = srt_commands(cues, look, base.as_ref());
+        let captions = concat_host::srt::to_captions(cues);
+        let count = captions.len();
+        let commands: Vec<Command> = place_captions(captions, look, base.as_ref())
+            .into_iter()
+            .collect();
         if commands.is_empty() {
             self.message = t("captions.noSubtitlesInFile");
             return;
         }
         self.open = false;
+        {
+            let mut cache = self.list_cache.borrow_mut();
+            cache.page = 0;
+            cache.filter_active = false;
+            cache.filtered.clear();
+            cache.filter_stamp = None;
+            cache.query.clear();
+        }
         log::info!(
             "captions: placed {count} captions from the subtitles in {}",
             crate::studio::file_name_of(&path.to_string_lossy())
@@ -975,6 +1631,7 @@ fn language_at(index: i32) -> Option<String> {
 /// Imported cues keep the file's timing, including captions shorter than
 /// generated speech segments. The title command applies the engine's minimum
 /// clip duration where needed.
+#[cfg(test)]
 fn srt_commands(cues: Vec<srt::Cue>, look: (f64, f64), base: Option<&Title>) -> Vec<Command> {
     place_captions(concat_host::srt::to_captions(cues), look, base)
         .into_iter()
@@ -1064,17 +1721,23 @@ struct Source {
 
 /// The clips on the current timeline that have sound, in the order they
 /// play: an audio clip, or a video whose file has an audio stream.
+/// Skips caption lanes so 20,000+ subtitle lines are never scanned.
 fn sources(studio: &Studio) -> Vec<Source> {
     let doc = studio.doc();
-    let mut clips: Vec<_> = doc_view::items(doc)
-        .into_iter()
-        .filter(|(_, clip)| studio.clip_has_sound(clip))
-        .map(|(id, clip)| {
+    let mut clips = Vec::new();
+    for lane_id in doc_view::lanes(doc) {
+        if doc_view::lane(doc, lane_id).is_some_and(|lane| lane.captions.is_some()) {
+            continue;
+        }
+        for (id, clip) in doc_view::on_lane(doc, lane_id) {
+            if !studio.clip_has_sound(clip) {
+                continue;
+            }
             let name = doc_view::media_of(doc, clip)
                 .map_or(clip.name.as_str(), |media| media.name.as_str());
-            (clip.start, id, name.to_owned())
-        })
-        .collect();
+            clips.push((clip.start, id, name.to_owned()));
+        }
+    }
     clips.sort_by_key(|(start, id, _)| (*start, *id));
     clips
         .into_iter()
@@ -1247,15 +1910,6 @@ fn wrap_caption(sentence: &str) -> Vec<String> {
     lines
 }
 
-/// Every caption of the timeline showing, in time order.
-fn list_rows(studio: &Studio) -> Vec<CaptionRow> {
-    let doc = studio.doc();
-    doc.view
-        .showing
-        .map(|sequence| caption_rows(doc, sequence, None))
-        .unwrap_or_default()
-}
-
 /// The caption list's edits as one step.
 fn edit_captions(studio: &mut Studio, edits: Vec<CaptionEdit>) {
     studio.apply(Command::EditCaptions { edits });
@@ -1275,21 +1929,145 @@ fn word_at(text: &str, caret: usize) -> Option<usize> {
         .or_else(|| spans.iter().position(|(_, from, _)| *from >= at))
 }
 
-/// Where a caption starts, as the list shows it: minutes, seconds and
-/// hundredths.
-fn caption_time(seconds: f64) -> String {
-    let hundredths = (seconds.max(0.0) * 100.0).round() as u64;
+/// Where a caption starts, as the list shows it: `HH:MM:SS,mmm` matching
+/// SubRip timestamps.
+fn caption_time(tick: concat_doc::Tick) -> String {
+    const TICKS_PER_MS: i64 = concat_doc::TICKS_PER_SECOND / 1000;
+    let millis = (tick.get().max(0) + TICKS_PER_MS / 2) / TICKS_PER_MS;
+    let total_secs = millis / 1000;
     format!(
-        "{}:{:02}.{:02}",
-        hundredths / 6000,
-        hundredths / 100 % 60,
-        hundredths % 100
+        "{:02}:{:02}:{:02},{:03}",
+        total_secs / 3600,
+        (total_secs / 60) % 60,
+        total_secs % 60,
+        millis % 1000
     )
+}
+
+/// Formats a count with a locale-appropriate thousands separator (`.` for
+/// Vietnamese, `,` elsewhere), e.g. `26.921`.
+fn format_count(n: usize) -> String {
+    let sep = if crate::i18n::current() == "vi" {
+        '.'
+    } else {
+        ','
+    };
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        let left = s.len() - i;
+        if i > 0 && left % 3 == 0 {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Finds `id`'s index in the time-sorted `entries` slice in O(log N).
+fn find_global_index(
+    entries: &[(concat_doc::Tick, ItemId)],
+    doc: &concat_doc::model::Model,
+    id: ItemId,
+) -> Option<usize> {
+    if let Some(item) = doc.items.get(id) {
+        let start = item.start;
+        let mut idx = entries.partition_point(|&(t, _)| t < start);
+        while idx < entries.len() && entries[idx].0 == start {
+            if entries[idx].1 == id {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+    }
+    entries.iter().position(|&(_, other)| other == id)
+}
+
+impl CaptionListCache {
+    fn visible_len(&self) -> usize {
+        if self.filter_active {
+            self.filtered.len()
+        } else {
+            self.entries.len()
+        }
+    }
+
+    fn page_start(&self) -> usize {
+        let pages = self.visible_len().div_ceil(CAPTION_PAGE_SIZE).max(1);
+        self.page.min(pages - 1) * CAPTION_PAGE_SIZE
+    }
+
+    fn visible_global(&self, vis_pos: usize) -> Option<usize> {
+        if self.filter_active {
+            self.filtered.get(vis_pos).copied()
+        } else {
+            (vis_pos < self.entries.len()).then_some(vis_pos)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{script_captions, source_label};
+
+    /// Captions from a SubRip file are tied to no clip, and still keep to
+    /// the footage when it is cut with a ripple: a caption over what is
+    /// deleted goes, one it runs into is cut to what is left, and every
+    /// caption after moves up by as much as the footage does.
+    #[test]
+    fn srt_captions_follow_a_ripple_delete_and_a_ripple_trim() {
+        use crate::doc_view::{self, bench::Bench};
+        use concat_doc::commands::{Command, Edge};
+        use concat_doc::model::MediaKind;
+        let mut bench = Bench::new();
+        let lane = bench.main_lane();
+        let media = bench.add_media("a.mov", MediaKind::Video, 4.0);
+        let first = bench.add_clip(media, lane, 0.0);
+        let middle = bench.add_clip(media, lane, 4.0);
+        let _last = bench.add_clip(media, lane, 8.0);
+        let cues = crate::srt::parse(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n\n2\n00:00:05,000 --> 00:00:06,000\ntwo\n\n\
+             3\n00:00:09,000 --> 00:00:10,000\nthree\n",
+        );
+        let commands = super::srt_commands(cues, (0.35, 0.04), None);
+        bench.apply(&Command::Batch { commands });
+        let cues_now = |bench: &Bench| -> Vec<(String, f64, f64)> {
+            crate::srt::title_cues(bench.doc(), None)
+                .into_iter()
+                .map(|cue| {
+                    (
+                        cue.text,
+                        doc_view::secs(cue.start),
+                        doc_view::secs(cue.end),
+                    )
+                })
+                .collect()
+        };
+        let same = |got: Vec<(String, f64, f64)>, wanted: &[(&str, f64, f64)]| {
+            assert_eq!(got.len(), wanted.len(), "{got:?}");
+            for ((text, start, end), (name, from, to)) in got.iter().zip(wanted) {
+                assert_eq!(text, name, "{got:?}");
+                assert!((start - from).abs() < 1e-6 && (end - to).abs() < 1e-6, "{got:?}");
+            }
+        };
+        // The middle clip deleted with ripple: its caption goes, and the
+        // last one's moves up four seconds with its clip.
+        bench.apply(&Command::RemoveClips {
+            items: vec![middle],
+            ripple: true,
+        });
+        same(cues_now(&bench), &[("one", 1.0, 2.0), ("three", 5.0, 6.0)]);
+        // A second and a half cut off the head of the first clip: the
+        // caption it runs into is cut to what is left of it, and the one
+        // after moves up by a second and a half.
+        bench.apply(&Command::TrimClip {
+            item: first,
+            edge: Edge::Head,
+            delta: doc_view::dur(1.5),
+            ripple: true,
+        });
+        same(cues_now(&bench), &[("one", 0.0, 0.5), ("three", 3.5, 4.5)]);
+    }
 
     /// A file's cues land as one edit, a short one and a two-line one
     /// kept as they were, and the captions written out read back as the

@@ -452,7 +452,7 @@ impl ExportPane {
         if studio.session.is_none() {
             return;
         }
-        if doc_view::items(studio.committed()).is_empty() {
+        if doc_view::item_count(studio.committed()) == 0 {
             self.phase = ExportPhase::Failed;
             self.message = t("export.nothingTimelineExport");
             return;
@@ -539,6 +539,7 @@ impl ExportPane {
                         0.0
                     };
                     let stage = match progress.stage {
+                        "preparing" => t("export.preparing"),
                         "rendering" => t("export.renderingVideo"),
                         concat_export::RENDERING_IN_SOFTWARE => t("export.renderingInSoftware"),
                         "mixing audio" => t("export.mixingAudio"),
@@ -584,7 +585,19 @@ impl ExportPane {
                 // At the export's own frame, not the project's: a 4K export
                 // of an HD edit was its captions painted at HD and scaled
                 // up, soft. The API's export paints them so too.
-                let Some(titles) = titles.clips_unless(&project, width, height, cancel) else {
+                let Some(titles) = titles.clips_unless_progress(
+                    &project,
+                    width,
+                    height,
+                    cancel,
+                    &mut |done, total| {
+                        report(export::Progress {
+                            frame: done as i64,
+                            total: total as i64,
+                            stage: "preparing",
+                        });
+                    },
+                ) else {
                     return Err(Halt::Cancelled);
                 };
                 let titles = titles.into_iter().map(|title| title.clip).collect();
@@ -628,12 +641,16 @@ impl ExportPane {
         let (width, height) = self.size(studio);
         let (num, den) = self.rate(studio);
         let rate = num as f32 / den as f32;
-        let placed = doc_view::items(studio.doc());
-        let clips = placed.len();
-        let titles = placed
-            .iter()
-            .filter(|(_, item)| doc_view::title(item).is_some())
-            .count();
+        let (clips, titles) = if self.open {
+            let placed = doc_view::items(studio.doc());
+            let titles = placed
+                .iter()
+                .filter(|(_, item)| doc_view::title(item).is_some())
+                .count();
+            (placed.len(), titles)
+        } else {
+            (0, 0)
+        };
         let frame = showing_frame(studio);
         let container = self.codec(studio).container();
         ExportData {

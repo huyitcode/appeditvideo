@@ -384,7 +384,7 @@ impl Studio {
     /// clip at all when nothing is selected.
     pub fn split_at(&mut self, at: f32, only_selected: bool) {
         let at = doc_view::tick(f64::from(at));
-        let victims: Vec<ItemId> = doc_view::items(self.doc())
+        let victims: Vec<ItemId> = doc_view::items_at(self.doc(), at)
             .into_iter()
             .filter(|(id, item)| {
                 cuts(item, at)
@@ -400,6 +400,45 @@ impl Studio {
         }
     }
 
+    /// Pack clips: every gap on one lane closed, as one undo step. The lane
+    /// is the selected clip's - the first selected, when several are - and
+    /// with nothing selected the main picture lane. On the main lane the
+    /// first clip comes to zero and, with linkage on, the other lanes keep
+    /// to the footage as a ripple keeps them; on any other lane the first
+    /// clip stays where it is. A locked lane is left alone, and says so.
+    pub fn close_gaps(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        self.flush_commit();
+        let target = {
+            let doc = self.doc();
+            self.selection
+                .iter()
+                .find_map(|id| doc_view::item_by(doc, id))
+                .map(|item| item.lane)
+                .or_else(|| doc_view::picture_lane(doc))
+                .map(|lane| (lane, doc_view::gaps_on(doc, lane)))
+        };
+        let Some((lane, gaps)) = target else {
+            self.notify(&t("tray.closeGapsNone"), false);
+            return;
+        };
+        if self.lane_locked(lane) {
+            self.notify(&t("tray.closeGapsLocked"), true);
+            return;
+        }
+        if gaps == 0 {
+            self.notify(&t("tray.closeGapsNone"), false);
+            return;
+        }
+        self.apply(Command::CloseGaps {
+            lane,
+            keep: Vec::new(),
+        });
+        self.notify(&tf("tray.closeGapsDone", &[&gaps]), false);
+    }
+
     /// Delete Left / Delete Right, Q and W: the selected clips the
     /// playhead runs through lose everything before it, or everything
     /// after it, as one undo step. With nothing selected, the one clip
@@ -410,7 +449,7 @@ impl Studio {
     /// https://github.com/jub0t/Concat/issues/400
     pub fn delete_to_playhead(&mut self, side: PlayheadSide) {
         let at = doc_view::tick(f64::from(self.playhead));
-        let under: Vec<String> = doc_view::items(self.doc())
+        let under: Vec<String> = doc_view::items_at(self.doc(), at)
             .into_iter()
             .filter(|(_, item)| cuts(item, at) && !self.lane_locked(item.lane))
             .map(|(id, _)| id.to_string())
@@ -1150,6 +1189,86 @@ mod tests {
 
     fn command_or_panic(command: Option<Command>) -> Command {
         command.expect("a cut")
+    }
+
+    #[test]
+    fn pack_clips_closes_every_gap_on_the_main_lane_from_zero() {
+        let mut bench = Bench::new();
+        let lane = bench.main_lane();
+        let media = bench.add_media("a.mov", MediaKind::Video, 4.0);
+        // A second of nothing first, then clips with gaps of 2 and of 5
+        // seconds between them, and two that already touch.
+        let a = bench.add_clip(media, lane, 1.0);
+        let b = bench.add_clip(media, lane, 7.0);
+        let c = bench.add_clip(media, lane, 11.0);
+        let d = bench.add_clip(media, lane, 20.0);
+        assert_eq!(doc_view::gaps_on(bench.doc(), lane), 3);
+        bench.apply(&Command::CloseGaps {
+            lane,
+            keep: Vec::new(),
+        });
+        let start = |bench: &Bench, id| doc_view::start_s(bench.doc().items.get(id).unwrap());
+        assert_eq!(
+            [a, b, c, d].map(|id| start(&bench, id)),
+            [0.0, 4.0, 8.0, 12.0]
+        );
+        assert_eq!(doc_view::gaps_on(bench.doc(), lane), 0);
+        // Nothing left to close is no edit at all, and no undo step.
+        let again = bench.apply(&Command::CloseGaps {
+            lane,
+            keep: Vec::new(),
+        });
+        assert_eq!(again.count, Some(0));
+    }
+
+    #[test]
+    fn a_clip_dragged_off_the_main_lane_leaves_it_packed_by_the_batch_the_drop_makes() {
+        let mut bench = Bench::new();
+        let main = bench.main_lane();
+        let over = bench.lane(0);
+        let media = bench.add_media("a.mov", MediaKind::Video, 4.0);
+        let a = bench.add_clip(media, main, 0.0);
+        let b = bench.add_clip(media, main, 4.0);
+        let c = bench.add_clip(media, main, 8.0);
+        // What the drop commits with auto ripple on: the move, then the
+        // lane closed up behind it, as one step.
+        bench.apply(&Command::Batch {
+            commands: vec![
+                Command::MoveClips {
+                    moves: vec![ClipMove {
+                        item: b,
+                        start: doc_view::tick(20.0),
+                        lane: Some(over),
+                    }],
+                },
+                Command::CloseGaps {
+                    lane: main,
+                    keep: vec![b],
+                },
+            ],
+        });
+        let start = |id| doc_view::start_s(bench.doc().items.get(id).unwrap());
+        assert_eq!(start(a), 0.0);
+        assert_eq!(start(c), 4.0, "the clip after the one dragged away closed up");
+        assert_eq!(start(b), 20.0, "the one dragged away is where it was dropped");
+    }
+
+    #[test]
+    fn pack_clips_on_another_lane_keeps_its_first_clip_where_it_is() {
+        let mut bench = Bench::new();
+        let media = bench.add_media("a.mov", MediaKind::Video, 4.0);
+        let over = bench.lane(0);
+        assert_ne!(over, bench.main_lane());
+        let x = bench.add_clip(media, over, 3.0);
+        let y = bench.add_clip(media, over, 10.0);
+        assert_eq!(doc_view::gaps_on(bench.doc(), over), 1);
+        bench.apply(&Command::CloseGaps {
+            lane: over,
+            keep: Vec::new(),
+        });
+        let start = |id| doc_view::start_s(bench.doc().items.get(id).unwrap());
+        assert_eq!(start(x), 3.0);
+        assert_eq!(start(y), 7.0);
     }
 
     #[test]

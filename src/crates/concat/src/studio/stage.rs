@@ -150,15 +150,13 @@ impl Studio {
     pub(super) fn stage_clips(&self) -> Vec<(String, &Item)> {
         let doc = self.doc();
         let playhead = doc_view::tick(f64::from(self.playhead));
-        // The lanes come bottom first, and each lane's items in time
-        // order, so the stack's order is the order they come in.
-        doc_view::items(doc)
+        // The lanes come bottom first, queried in O(lanes * log N) from the
+        // lane index so a 20,000-caption timeline never scans off-screen items.
+        doc_view::items_at(doc, playhead)
             .into_iter()
             .filter(|(_, clip)| {
                 self.kind(clip).is_visual()
                     && doc_view::lane(doc, clip.lane).is_some_and(|lane| lane.visible)
-                    && clip.start <= playhead
-                    && playhead < doc_view::end(clip)
             })
             .map(|(id, clip)| (id.to_string(), clip))
             .collect()

@@ -456,6 +456,7 @@ mod tests {
                 frame_rate_fraction: rate.to_owned(),
                 color_range: None,
                 color_space: Default::default(),
+                duration: None,
             }),
             audio: None,
             audio_tracks: Vec::new(),

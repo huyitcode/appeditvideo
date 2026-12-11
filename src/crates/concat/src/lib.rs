@@ -1129,6 +1129,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_media_remove_selected(on_window!(|state| {
         state.handle(Msg::Media(MediaMsg::RemoveSelected));
     }));
+    editor.on_media_select_all(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::SelectAll));
+    }));
+    editor.on_media_clear_selection(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::ClearSelection));
+    }));
+    editor.on_media_add_selected(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::AddSelectedAtPlayhead));
+    }));
     // Not through the handler macro: nothing here changes the state, and
     // the dialog is asked on a turn of its own with the studio unborrowed;
     // a phone's picker is another screen, and its files come back later.
@@ -1765,6 +1774,34 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         list.on_keyword(on_window!(|state, row: i32, caret: i32| {
             if let (Ok(index), Ok(caret)) = (usize::try_from(row), usize::try_from(caret)) {
                 state.handle(Msg::Captions(M::ListKeyword { index, caret }));
+            }
+        }));
+        list.on_prev_page(on_window!(|state| {
+            state.handle(Msg::Captions(M::ListPage(-1)));
+        }));
+        list.on_next_page(on_window!(|state| {
+            state.handle(Msg::Captions(M::ListPage(1)));
+        }));
+        list.on_jump_to_playhead(on_window!(|state| {
+            state.handle(Msg::Captions(M::ListJumpToPlayhead));
+        }));
+        list.on_query_changed(on_window!(|state, text: SharedString| {
+            state.handle(Msg::Captions(M::ListQueryChanged(text.to_string())));
+        }));
+        list.on_query_submitted(on_window!(|state, text: SharedString| {
+            state.handle(Msg::Captions(M::ListQuerySubmitted(text.to_string())));
+        }));
+        list.on_jump_to_active(on_window!(|state| {
+            state.handle(Msg::Captions(M::ListJumpToActive));
+        }));
+        list.on_add_after(on_window!(|state, id: SharedString| {
+            if let Ok(item) = id.parse() {
+                state.handle(Msg::Captions(M::ListAddAfter(item)));
+            }
+        }));
+        list.on_delete_row(on_window!(|state, id: SharedString| {
+            if let Ok(item) = id.parse() {
+                state.handle(Msg::Captions(M::ListDeleteRow(item)));
             }
         }));
     }
@@ -2744,6 +2781,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                             },
                         ),
                         "export" => state.handle(Msg::Export(ExportMsg::Open)),
+                        "export-subtitles" => state.handle(Msg::Captions(CaptionsMsg::ExportSrt)),
                         "template" => state.save_template(),
                         "speech" => state.handle(Msg::Speech(SpeechMsg::Open)),
                         "clear-cache" => state.clear_project_cache(),

@@ -9,6 +9,12 @@ use super::*;
 /// a timeline not painted yet, and wait for the painter's thread.
 const LIVE_AT_ONCE: usize = 4;
 
+/// Size of each sliding time bucket (in seconds) for live preview title
+/// painting. Each bucket covers `[bucket - 1, bucket + 3)` (= 120s window
+/// around the playhead), so a 20-hour timeline with 20,000+ captions only
+/// paints and flattens ~30 nearby captions instead of the entire project.
+const PREVIEW_TITLE_BUCKET_SECS: i64 = 30;
+
 impl Studio {
     // ── the monitor ──
 
@@ -39,40 +45,56 @@ impl Studio {
         // without it the monitor would show every cutout as shot.
         let project_dir = std::path::PathBuf::from(session.path());
         let (width, height) = self.output_size();
+        let preview_s = f64::from(self.preview_time()).max(0.0);
+        let bucket = (preview_s / PREVIEW_TITLE_BUCKET_SECS as f64).floor() as i64;
+        let win_from = doc_view::tick(((bucket - 1).max(0) * PREVIEW_TITLE_BUCKET_SECS) as f64);
+        let win_to = doc_view::tick(((bucket + 3) * PREVIEW_TITLE_BUCKET_SECS) as f64);
         // The flattening is the document's, not the frame's: kept between
-        // frames of an unchanged document and handed over by pointer, so
-        // playback and scrubbing neither flatten nor plan again. A gesture
-        // in flight - the echo - is not the document, and flattens fresh.
+        // frames of an unchanged document (within the same 30s title bucket)
+        // and handed over by pointer, so playback and scrubbing neither
+        // flatten nor plan again. A gesture in flight - the echo - is not
+        // the document, and flattens fresh.
         let cached = self.echo.is_none()
-            && self
-                .flat
-                .as_ref()
-                .is_some_and(|(at, w, h, _)| *at == self.revision && *w == width && *h == height);
+            && self.flat.as_ref().is_some_and(|(at, w, h, b, _)| {
+                *at == self.revision && *w == width && *h == height && *b == bucket
+            });
         let mut painted_all = true;
         let clips = if cached {
-            std::sync::Arc::clone(&self.flat.as_ref().expect("checked").3)
+            std::sync::Arc::clone(&self.flat.as_ref().expect("checked").4)
         } else {
-            let mut clips = doc_view::flattened(self.doc(), Some(&project_dir));
-            // Titles, painted to pictures and rejoined; see concat-host's
-            // titles. Always at the output's own size, whatever the
-            // monitor's quality: a title is painted once, the monitor
-            // scales it like any picture, and Quarter, Half and Full share
-            // one painting - where each quality, and each change in flight,
-            // painted every caption again at its own size. Held in memory
-            // as its words alone, and handed to the monitor once each.
+            let mut clips = if self.echo.is_none() {
+                if let Some((at, base)) = self.flat_base.as_ref()
+                    && *at == self.revision
+                {
+                    base.clone()
+                } else {
+                    let base = doc_view::flattened(self.doc(), Some(&project_dir));
+                    self.flat_base = Some((self.revision, base.clone()));
+                    base
+                }
+            } else {
+                doc_view::flattened(self.doc(), Some(&project_dir))
+            };
+            // Titles overlapping the sliding window around the playhead,
+            // painted to pictures and rejoined; see concat-host's titles.
+            // Full export still renders every title via `clips_unless`.
             let (titles, complete) = if self.echo.is_some() {
                 // A change in flight: the title being changed is painted
-                // on the spot, the rest are the paintings already held. A
-                // timeline not painted yet is left to the painter below.
+                // on the spot, the rest are the paintings already held.
+                self.host.titles.clips_live_within_in(
+                    self.doc(),
+                    width,
+                    height,
+                    LIVE_AT_ONCE,
+                    win_from,
+                    win_to,
+                )
+            } else {
+                // The titles in the current window painted already; the rest
+                // in this window are painted on a background thread.
                 self.host
                     .titles
-                    .clips_live_within(self.doc(), width, height, LIVE_AT_ONCE)
-            } else {
-                // The titles painted already; the rest are painted on a
-                // thread of their own and the frame asked for again when
-                // they are in. A transcribed interview is hundreds of
-                // captions, and painting them here held the window.
-                self.host.titles.ready_live(self.doc(), width, height)
+                    .ready_live_in(self.doc(), width, height, win_from, win_to)
             };
             for title in titles {
                 self.title_blocks
@@ -86,10 +108,16 @@ impl Studio {
             }
             painted_all = complete;
             let clips = std::sync::Arc::new(clips);
-            // Kept only once every title is in it, so the frame after the
-            // painter is done flattens again and finds them.
+            // Kept only once every title in this window is in it, so the
+            // frame after the painter is done flattens again and finds them.
             if self.echo.is_none() && painted_all {
-                self.flat = Some((self.revision, width, height, std::sync::Arc::clone(&clips)));
+                self.flat = Some((
+                    self.revision,
+                    width,
+                    height,
+                    bucket,
+                    std::sync::Arc::clone(&clips),
+                ));
             }
             clips
         };
@@ -139,20 +167,28 @@ impl Studio {
         let clips = own.map(std::sync::Arc::new).unwrap_or(clips);
         let settings = session.frame();
         if !painted_all {
-            self.paint_titles(width, height);
+            self.paint_titles(width, height, bucket, win_from, win_to);
         }
         Some((clips, settings))
     }
 
-    /// Paints the titles the monitor does not have yet, at `width` by
-    /// `height`, on every core and off the window's thread, and asks for
-    /// the frame again when they are done. One run at a time: a frame asked
-    /// for meanwhile shows what is painted and leaves the run to finish.
-    fn paint_titles(&mut self, width: u32, height: u32) {
-        // Once a document revision and size: a title that will not paint
-        // stays missing, and must not send the painter round again for
-        // every frame after.
-        let attempt = (self.revision, width, height);
+    /// Paints the titles in `[win_from, win_to)` that the monitor does not
+    /// have yet, at `width` by `height`, on every core and off the window's
+    /// thread, and asks for the frame again when they are done. One run at
+    /// a time: a frame asked for meanwhile shows what is painted and leaves
+    /// the run to finish.
+    fn paint_titles(
+        &mut self,
+        width: u32,
+        height: u32,
+        bucket: i64,
+        win_from: Tick,
+        win_to: Tick,
+    ) {
+        // Once per document revision, size and time bucket: a title that
+        // will not paint stays missing, and must not send the painter round
+        // again for every frame after.
+        let attempt = (self.revision, width, height, bucket);
         if self.titles_painting || self.titles_tried == Some(attempt) {
             return;
         }
@@ -162,7 +198,7 @@ impl Studio {
         let project = Doc::clone(self.doc());
         crate::host::spawn_in_project_publishing(
             move || {
-                titles.paint_live_all(&project, width, height);
+                titles.paint_live_in(&project, width, height, win_from, win_to);
             },
             |studio, _, _, ()| {
                 studio.titles_painting = false;
@@ -282,6 +318,31 @@ impl Studio {
     /// lets it, which is the default, so the ruler can be clicked beyond the
     /// last clip and something placed at the playhead there.
     pub fn seek(&mut self, seconds: f32) {
+        let _ = self.seek_inner(seconds);
+    }
+
+    /// Moves the playhead to `seconds` and scrolls the timeline horizontally
+    /// so that instant lands comfortably in view (about 30% from the left
+    /// edge whenever it is off-screen or near the edges, or always when
+    /// `center` is true).
+    pub fn seek_and_reveal(&mut self, seconds: f32, center: bool) {
+        if !self.seek_inner(seconds) {
+            return;
+        }
+        let target = self.playhead;
+        let screen = self.lanes.width * self.lanes.seconds_per_pixel;
+        if screen > 0.0 {
+            let left = self.lanes.scroll_left;
+            let visible = target >= left + screen * 0.15 && target <= left + screen * 0.75;
+            if center || !visible {
+                self.lanes.scroll_left = (target - screen * 0.30).max(0.0);
+            }
+        } else {
+            self.lanes.scroll_left = target.max(0.0);
+        }
+    }
+
+    fn seek_inner(&mut self, seconds: f32) -> bool {
         // The playhead belongs to a voiceover take until it stops: moved
         // under it, the words would land away from the frames they were
         // spoken to.
@@ -289,7 +350,7 @@ impl Studio {
             if first {
                 self.notify(&t("voiceover.playheadHeld"), false);
             }
-            return;
+            return false;
         }
         // The timeline was clicked: it has the monitor back.
         self.close_source();
@@ -299,6 +360,7 @@ impl Studio {
         }
         self.host.playback.seek(f64::from(self.playhead));
         self.request_preview();
+        true
     }
 
     /// A scrub: the playhead goes to `seconds`, snapped as Settings says.

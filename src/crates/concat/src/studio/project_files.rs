@@ -212,6 +212,7 @@ impl Studio {
                 self.audition = None;
                 self.revision += 1;
                 self.flat = None;
+                self.flat_base = None;
                 self.sync_audio();
                 self.request_media_art();
                 self.request_preview();
@@ -471,6 +472,7 @@ impl Studio {
         self.audition = None;
         self.revision += 1;
         self.flat = None;
+        self.flat_base = None;
         self.host
             .playback
             .set_clips(std::path::PathBuf::new(), Vec::new());

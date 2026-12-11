@@ -58,6 +58,83 @@ component TrayButton inherits IconButton {
     idle: Theme.fg;
 }
 
+/// Compact logarithmic zoom slider between `-` and `+` on the timeline tray:
+/// click or drag to zoom smoothly between `ZOOM_OUT_LIMIT` (1.5 s/px, left)
+/// and `ZOOM_IN_LIMIT` (0.0005 s/px, right), or double-click for default zoom.
+component ZoomSlider inherits Rectangle {
+    in property <float> seconds-per-pixel: 0.05;
+    callback zoom(factor: float);
+
+    property <float> min-spp: 0.0005;
+    property <float> max-spp: 1.5;
+    property <float> ratio: 3000.0;
+    property <float> spp: Math.clamp(root.seconds-per-pixel, root.min-spp, root.max-spp);
+    property <float> percent: Math.clamp(Math.log(root.max-spp / root.spp, root.ratio), 0.0, 1.0);
+    property <length> inset: 6px;
+    property <length> usable: Math.max(1px, root.width - 2 * root.inset);
+    property <bool> live: touch.has-hover || touch.pressed;
+
+    width: 92px;
+    height: 26px;
+
+    function apply-at(at: length) {
+        let t = Math.clamp((at - root.inset) / root.usable, 0.0, 1.0);
+        let target = root.max-spp * Math.pow(root.ratio, -t);
+        root.zoom(target / root.spp);
+    }
+
+    // Groove track.
+    Rectangle {
+        x: root.inset;
+        y: (parent.height - self.height) / 2;
+        width: root.usable;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.line-strong;
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width * root.percent;
+            height: parent.height;
+            border-radius: parent.border-radius;
+            background: Theme.accent;
+        }
+    }
+
+    // Draggable thumb.
+    Rectangle {
+        property <length> size: touch.pressed ? 13px : (root.live ? 12px : 10px);
+        x: root.inset + root.usable * root.percent - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: self.size;
+        height: self.size;
+        border-radius: self.width / 2;
+        background: touch.pressed ? Theme.grip-active : Theme.grip;
+        border-width: 1px;
+        border-color: root.live ? Theme.accent : Theme.grip-edge;
+
+        animate width, height { duration: 100ms; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.apply-at(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.apply-at(self.mouse-x);
+            }
+        }
+        double-clicked => {
+            root.zoom(0.05 / root.spp);
+        }
+    }
+}
+
 // One row of the add menu and its submenu: a word, a mark at the end.
 component MenuItem inherits Rectangle {
     in property <string> text;
@@ -189,6 +266,8 @@ export component TimelineTray inherits Rectangle {
     in property <float> record-level;
     /// The VU meters at the lanes' right edge are shown.
     in property <bool> meters-shown: true;
+    /// Current timeline zoom in seconds per pixel, driving the zoom slider.
+    in property <float> seconds-per-pixel: 0.05;
 
     callback tool-changed(tool: TimelineTool);
     callback snap-changed(snap: bool);
@@ -236,10 +315,12 @@ export component TimelineTray inherits Rectangle {
     /// chevron 42, a divider 9 (one sits before 1, 3, 6, 9, 10, 12, 16, 20
     /// and 23), the Add button 26, the stretch 0, the More button 26 while
     /// anything is in it, 4px between every two children and 8px at each
-    /// end. A button added to the row adds a column here.
-    property <[length]> need: [76px, 119px, 149px, 192px, 222px, 252px, 295px,
-        325px, 355px, 414px, 457px, 487px, 530px, 560px, 590px, 620px, 663px,
-        693px, 723px, 769px, 812px, 842px, 872px, 885px];
+    /// end. A button added to the row adds a column here. Pack clips, the
+    /// 26px button after Add track that always stays, is in every column:
+    /// 30px with its spacing.
+    property <[length]> need: [106px, 149px, 179px, 222px, 252px, 282px, 325px,
+        355px, 385px, 444px, 487px, 517px, 560px, 590px, 620px, 650px, 693px,
+        723px, 753px, 799px, 842px, 872px, 998px, 1011px];
     /// The More menu's height with k buttons on the bar: 12px of padding,
     /// a 26px row for each button off it (the preview axis has two: the
     /// switch and its options), and a 9px rule between groups.
@@ -323,6 +404,19 @@ export component TimelineTray inherits Rectangle {
 
         AddMenu {
             add-track(bottom) => { root.add-track(bottom); }
+        }
+
+        // Auto ripple, as CapCut has it: on, a delete, a trim or a move
+        // that would leave a gap on the main lane closes it behind it, and
+        // the lanes linked to it keep to the footage. The same setting as
+        // the magnetic row further along. It always stays on the bar, so
+        // it has no row of its own in the More menu.
+        TrayButton {
+            glyph: Glyph.magnet;
+            label: I18n.t("tray.autoRipple");
+            icon-size: 16px;
+            checked: root.magnetic;
+            clicked => { root.magnetic-changed(!root.magnetic); }
         }
 
         if root.shows(1): Divider { }
@@ -590,6 +684,10 @@ export component TimelineTray inherits Rectangle {
             // Above 1 is out: the factor multiplies seconds-per-pixel, so a
             // bigger number is more seconds in the same pixel.
             clicked => { root.zoom(1.4); }
+        }
+        if root.shows(22): ZoomSlider {
+            seconds-per-pixel: root.seconds-per-pixel;
+            zoom(factor) => { root.zoom(factor); }
         }
         if root.shows(22): TrayButton {
             glyph: Glyph.plus;

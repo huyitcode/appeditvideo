@@ -335,7 +335,11 @@ impl Ed<'_> {
                 }
                 self.update(id, |item| item.len = len)?;
                 if ripple {
-                    self.ripple(item.lane, end, change, true, &[id])?;
+                    // The caption lanes lose the same stretch of time the
+                    // footage does: its tail, which is what a shorter clip
+                    // no longer covers.
+                    let cut = (change < TickDur::ZERO).then(|| (end + change, end));
+                    self.ripple_in(item.lane, end, change, true, &[id], cut)?;
                 }
             }
             Edge::Head => {
@@ -369,7 +373,10 @@ impl Ed<'_> {
                     }
                 })?;
                 if ripple {
-                    self.ripple(item.lane, end, -shift, true, &[id])?;
+                    // The head that went: from the clip's start to where
+                    // it starts to show now.
+                    let cut = (shift > TickDur::ZERO).then(|| (item.start, item.start + shift));
+                    self.ripple_in(item.lane, end, -shift, true, &[id], cut)?;
                 }
             }
         }
@@ -483,6 +490,30 @@ impl Ed<'_> {
                         .fold(TickDur::ZERO, |sum, (_, len)| sum + *len);
                     if by > TickDur::ZERO {
                         self.update(id, |item| item.start = floor_zero(start - by))?;
+                    }
+                }
+                // With the sequence's linkage on, the caption lanes lose
+                // the time of what went on the main lane, from the last
+                // stretch to the first so each is read where it was.
+                let sequence = self.sequence_of(lane)?;
+                let linkage = self.d.sequences.get(sequence).is_some_and(|s| s.linkage);
+                let main = super::place::lanes(self.d, sequence).first() == Some(&lane);
+                if linkage && main {
+                    let mut cuts = spans.clone();
+                    cuts.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
+                    let captions: Vec<LaneId> = super::place::lanes(self.d, sequence)
+                        .into_iter()
+                        .filter(|other| {
+                            self.d
+                                .lanes
+                                .get(*other)
+                                .is_some_and(|lane| lane.captions.is_some())
+                        })
+                        .collect();
+                    for caption_lane in captions {
+                        for (start, len) in &cuts {
+                            self.cut_lane_time(caption_lane, *start, *start + *len, &[])?;
+                        }
                     }
                 }
             }

@@ -1593,52 +1593,58 @@ impl Studio {
         let project = std::path::PathBuf::from(session.path());
         let mut next: Option<(String, RegionRequest)> = None;
         let mut tripped = Vec::new();
-        'clips: for (_, clip) in doc_view::items(self.doc()) {
-            let Some(cutout) = clip.picture.cutout.as_ref() else {
-                continue;
-            };
-            if cutout.mode != model::CutoutMode::Custom || !self.kind(clip).is_visual() {
+        'clips: for lane_id in doc_view::lanes(self.doc()) {
+            // Caption lanes hold text titles only, never media cutouts.
+            if doc_view::lane(self.doc(), lane_id).is_some_and(|lane| lane.captions.is_some()) {
                 continue;
             }
-            let (Some(media_id), Some(media)) = (
-                doc_view::media_id(clip),
-                doc_view::media_of(self.doc(), clip),
-            ) else {
-                continue;
-            };
-            // The source the clip shows, as the mask analysis reckons it.
-            let Some((from, span)) = doc_view::covered(clip) else {
-                continue;
-            };
-            let (a, b) = (doc_view::secs(from), doc_view::secs(from + span));
-            let range = (a.min(b), a.max(b));
-            for stroke in &cutout.strokes {
-                let request = RegionRequest {
-                    project: project.clone(),
-                    media_path: media.path.clone(),
-                    media_size: media
-                        .size
-                        .map_or((0, 0), |size| (size.width.get(), size.height.get())),
-                    still: media.kind == model::MediaKind::Image,
-                    subject: cutout.subject.clone(),
-                    ranges: vec![range],
-                    stroke: stroke.clone(),
+            for (_, clip) in doc_view::on_lane(self.doc(), lane_id) {
+                let Some(cutout) = clip.picture.cutout.as_ref() else {
+                    continue;
                 };
-                if !request.outstanding() {
+                if cutout.mode != model::CutoutMode::Custom || !self.kind(clip).is_visual() {
                     continue;
                 }
-                // The app died reading this one last time: reading it
-                // again by itself closed the app on every open, with the
-                // project shut inside. Painting the stroke again reads it.
-                if request.tripped() {
-                    tripped.push(request.dir());
+                let (Some(media_id), Some(media)) = (
+                    doc_view::media_id(clip),
+                    doc_view::media_of(self.doc(), clip),
+                ) else {
                     continue;
+                };
+                // The source the clip shows, as the mask analysis reckons it.
+                let Some((from, span)) = doc_view::covered(clip) else {
+                    continue;
+                };
+                let (a, b) = (doc_view::secs(from), doc_view::secs(from + span));
+                let range = (a.min(b), a.max(b));
+                for stroke in &cutout.strokes {
+                    let request = RegionRequest {
+                        project: project.clone(),
+                        media_path: media.path.clone(),
+                        media_size: media
+                            .size
+                            .map_or((0, 0), |size| (size.width.get(), size.height.get())),
+                        still: media.kind == model::MediaKind::Image,
+                        subject: cutout.subject.clone(),
+                        ranges: vec![range],
+                        stroke: stroke.clone(),
+                    };
+                    if !request.outstanding() {
+                        continue;
+                    }
+                    // The app died reading this one last time: reading it
+                    // again by itself closed the app on every open, with the
+                    // project shut inside. Painting the stroke again reads it.
+                    if request.tripped() {
+                        tripped.push(request.dir());
+                        continue;
+                    }
+                    next = Some((
+                        Self::analysis_key(&media_id.to_string(), &cutout.subject),
+                        request,
+                    ));
+                    break 'clips;
                 }
-                next = Some((
-                    Self::analysis_key(&media_id.to_string(), &cutout.subject),
-                    request,
-                ));
-                break 'clips;
             }
         }
         for dir in tripped {
@@ -1935,7 +1941,7 @@ impl Studio {
         editor.set_project_duration(frames_timecode(self.duration(), self.frame_rate()).into());
         editor.set_count_media(self.doc().media.len() as i32);
         editor.set_count_tracks(doc_view::lanes(self.doc()).len() as i32);
-        editor.set_count_clips(doc_view::items(self.doc()).len() as i32);
+        editor.set_count_clips(doc_view::item_count(self.doc()) as i32);
         // What the file holds and this build cannot show: a row only while
         // there is any, its whole sentence behind it.
         let notes = self
@@ -1991,28 +1997,71 @@ impl Studio {
         );
         sync(&models.caption_languages, self.captions.language_rows(self));
         let captions = self.captions.data(self);
-        // The caption list, while the panel showing it is up.
-        if self.captions.shown || self.captions.open {
-            sync(&models.caption_rows, self.captions.list_data(self));
-        }
-        // The inspector is the captions' own while the Library's Captions
-        // page is up, with nothing selected or a caption.
+        // The inspector shows the caption list tab whenever the Library's
+        // Captions page is up, a caption clip is selected, or any text clip is
+        // selected while the timeline has captions.
         {
+            let doc = self.doc();
+            let selected_id = self
+                .sole_selection()
+                .and_then(|id| crate::doc_view::parse::<concat_doc::model::ItemId>(&id));
+            let selected_item = selected_id.and_then(|id| doc.items.get(id));
+            let on_text = selected_item
+                .is_some_and(|item| doc_view::kind(doc, item) == Kind::Text);
+            let on_caption = selected_item
+                .and_then(|item| doc.lanes.get(item.lane))
+                .is_some_and(|lane| lane.captions.is_some());
+            let total_captions = self.captions.entries_len(self);
+            let list_up = self.captions.shown
+                || self.captions.open
+                || on_caption
+                || (on_text && total_captions > 0);
             let list = app.global::<crate::ui::CaptionList>();
             if list.get_inspecting() != self.captions.shown {
                 list.set_inspecting(self.captions.shown);
             }
-            let doc = self.doc();
-            let on_caption = self
-                .sole_selection()
-                .and_then(|id| {
-                    doc.items
-                        .get(crate::doc_view::parse::<concat_doc::model::ItemId>(&id)?)
-                })
-                .and_then(|item| doc.lanes.get(item.lane))
-                .is_some_and(|lane| lane.captions.is_some());
             if list.get_on_caption() != on_caption {
                 list.set_on_caption(on_caption);
+            }
+            let total_i32 = i32::try_from(total_captions).unwrap_or(i32::MAX);
+            if list.get_total_count() != total_i32 {
+                list.set_total_count(total_i32);
+            }
+            if list_up {
+                self.captions.sync_timeline_selection(self, selected_id);
+                if let Some(rows) = self.captions.list_data_if_changed(self) {
+                    sync(&models.caption_rows, rows);
+                }
+                let (show_pager, has_prev, has_next, page_info) = self.captions.list_pager(self);
+                if list.get_show_pager() != show_pager {
+                    list.set_show_pager(show_pager);
+                }
+                if list.get_has_prev() != has_prev {
+                    list.set_has_prev(has_prev);
+                }
+                if list.get_has_next() != has_next {
+                    list.set_has_next(has_next);
+                }
+                if list.get_page_info().as_str() != page_info {
+                    list.set_page_info(page_info.into());
+                }
+                let (_, count_badge, active_badge, query, scroll_row, scroll_token) =
+                    self.captions.list_header(self);
+                if list.get_count_badge().as_str() != count_badge {
+                    list.set_count_badge(count_badge.into());
+                }
+                if list.get_active_badge().as_str() != active_badge {
+                    list.set_active_badge(active_badge.into());
+                }
+                if list.get_query().as_str() != query {
+                    list.set_query(query.into());
+                }
+                if list.get_scroll_row() != scroll_row {
+                    list.set_scroll_row(scroll_row);
+                }
+                if list.get_scroll_token() != scroll_token {
+                    list.set_scroll_token(scroll_token);
+                }
             }
         }
         // The captions' look: the caption styles as cards, built-in and
@@ -2525,10 +2574,12 @@ impl Studio {
         };
         let selected = self.selection.len();
         let playhead = f64::from(self.playhead);
-        let straddled = doc_view::items(self.doc()).iter().any(|(_, clip)| {
-            doc_view::start_s(clip) + f64::from(MIN_DURATION) < playhead
-                && playhead < doc_view::end_s(clip) - f64::from(MIN_DURATION)
-        });
+        let straddled = doc_view::items_at(self.doc(), doc_view::tick(playhead))
+            .iter()
+            .any(|(_, clip)| {
+                doc_view::start_s(clip) + f64::from(MIN_DURATION) < playhead
+                    && playhead < doc_view::end_s(clip) - f64::from(MIN_DURATION)
+            });
         let (can_undo, can_redo) = self.session.as_ref().map_or((false, false), |session| {
             (session.can_undo(), session.can_redo())
         });
@@ -2569,7 +2620,17 @@ impl Studio {
                     t("studio.export"),
                     Glyph::Export,
                     &keymap::label(&self.prefs, "export"),
-                    !doc_view::items(self.doc()).is_empty(),
+                    doc_view::item_count(self.doc()) > 0,
+                ),
+                // The captions on their own, as a SubRip file: the same
+                // verb as the Captions panel's Export SRT, without the
+                // video. Off until a title is on the timeline.
+                row(
+                    "export-subtitles",
+                    t("studio.exportSubtitles"),
+                    Glyph::Export,
+                    "",
+                    crate::srt::busiest_title_lane(self.doc()).is_some(),
                 ),
                 row(
                     "template",

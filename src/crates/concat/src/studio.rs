@@ -1202,21 +1202,26 @@ pub struct Studio {
     /// Counts every change to the document. What the flattened clip list
     /// below is keyed on, so a frame of an unchanged document reuses it.
     revision: u64,
-    /// The last flattening of the document for the monitor - titles
-    /// included - and the revision and output size it was made at. Shared
-    /// with the monitor by pointer, so it can keep its plan for as long as
-    /// the list is the same one.
+    /// The last flattening of the document for the monitor - titles within
+    /// the current sliding preview window included - keyed by revision,
+    /// output size, and time bucket. Shared with the monitor by pointer, so
+    /// it can keep its plan for as long as the list is the same one.
     flat: Option<(
         u64,
         u32,
         u32,
+        i64,
         std::sync::Arc<Vec<concat_export::ExportClip>>,
     )>,
+    /// The non-title flattened clips for `revision`, reused across sliding
+    /// title buckets so scrubbing a 20h timeline with 20k captions does not
+    /// re-flatten the whole document on every 30-second boundary.
+    flat_base: Option<(u64, Vec<concat_export::ExportClip>)>,
     /// A run painting the titles the monitor is missing is under way; see
     /// `Studio::paint_titles`.
     titles_painting: bool,
-    /// The revision and size the painter last ran for.
-    titles_tried: Option<(u64, u32, u32)>,
+    /// The revision, size, and time bucket the painter last ran for.
+    titles_tried: Option<(u64, u32, u32, i64)>,
     /// An inspector commit waiting to land: a knob being dragged commits
     /// on every move, and each commit was a command, an undo of the last,
     /// a rebuild of the mix and a full publish. The commit is held until
@@ -1995,6 +2000,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::AddCutoutStroke { .. } => "Smart brush stroke",
         Command::MoveClips { .. } => "Move",
         Command::MoveClipsToNewTrack { .. } => "Move to a new lane",
+        Command::CloseGaps { .. } => "Close gaps",
         Command::TrimClip { .. } => "Trim",
         Command::SplitClips { .. } => "Split",
         Command::DuplicateClips { .. } => "Duplicate",
@@ -3025,6 +3031,7 @@ impl Studio {
             audition: None,
             revision: 0,
             flat: None,
+            flat_base: None,
             titles_painting: false,
             titles_tried: None,
             commit_pending: false,

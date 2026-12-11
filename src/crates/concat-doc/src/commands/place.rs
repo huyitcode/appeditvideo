@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use crate::model::{Item, ItemId, Lane, LaneId, Model, OrderKey, SequenceId};
 use crate::time::{Tick, TickDur, TickLen};
 
-use super::{CommandError, Ed};
+use super::{CommandError, Ed, MIN_LEN};
 
 /// Where a new lane goes in its sequence's stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -251,19 +251,141 @@ impl Ed<'_> {
         linked: bool,
         except: &[ItemId],
     ) -> Result<(), CommandError> {
+        self.ripple_in(lane, at, by, linked, except, None)
+    }
+
+    /// [`Self::ripple`], and with `cut` - the stretch of time an edit took
+    /// out of the main lane, `[from, to)` - the caption lanes take that
+    /// stretch out too, rather than being moved along as far as they can
+    /// (see [`Self::cut_lane_time`]): what a ripple trim and a ripple
+    /// delete leave of the captions that are tied to no clip, the ones a
+    /// SubRip file made.
+    pub(crate) fn ripple_in(
+        &mut self,
+        lane: LaneId,
+        at: Tick,
+        by: TickDur,
+        linked: bool,
+        except: &[ItemId],
+        cut: Option<(Tick, Tick)>,
+    ) -> Result<(), CommandError> {
         if by == TickDur::ZERO {
             return Ok(());
         }
         let sequence = self.sequence_of(lane)?;
         let mut moving = vec![lane];
+        let mut cutting = Vec::new();
         let all = lanes(self.d, sequence);
         let linkage = self.d.sequences.get(sequence).is_some_and(|s| s.linkage);
         if linked && linkage && all.first() == Some(&lane) {
-            moving.extend(all.iter().copied().filter(|l| *l != lane));
+            for other in all.iter().copied().filter(|l| *l != lane) {
+                let captions = self
+                    .d
+                    .lanes
+                    .get(other)
+                    .is_some_and(|lane| lane.captions.is_some());
+                if captions && cut.is_some() {
+                    cutting.push(other);
+                } else {
+                    moving.push(other);
+                }
+            }
         }
         for lane in moving {
             self.shift_lane(lane, at, by, except)?;
         }
+        if let Some((from, to)) = cut {
+            for lane in cutting {
+                self.cut_lane_time(lane, from, to, except)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the time `[from, to)` out of a caption lane, as a ripple edit
+    /// takes it out of the footage: a caption wholly inside it goes, one it
+    /// runs into is cut to what is left of it, one it falls inside is
+    /// shortened by it, and every caption after it moves up by as much.
+    /// A caption heard in a clip is left to its clip, which places it again
+    /// where it plays; only one after the stretch is moved, as the clip is.
+    pub(crate) fn cut_lane_time(
+        &mut self,
+        lane: LaneId,
+        from: Tick,
+        to: Tick,
+        except: &[ItemId],
+    ) -> Result<(), CommandError> {
+        if to <= from {
+            return Ok(());
+        }
+        let cut = to - from;
+        let map = |t: Tick| {
+            if t <= from {
+                t
+            } else if t < to {
+                from
+            } else {
+                t - cut
+            }
+        };
+        let on = self.d.items.index().overlapping(lane, from, Tick::MAX);
+        for (id, start, end) in on {
+            if except.contains(&id) {
+                continue;
+            }
+            if start >= to {
+                self.update(id, |item| item.start = start - cut)?;
+                continue;
+            }
+            if self.d.items.get(id).is_some_and(|item| item.heard.is_some()) {
+                continue;
+            }
+            let (new_start, new_end) = (map(start), map(end));
+            match (new_end - new_start).to_len() {
+                Some(len) if len.get() >= MIN_LEN.get() => {
+                    // What it showed of the part taken out is skipped, so
+                    // the rest still shows what it showed at its own time.
+                    let skipped = if start >= from {
+                        to - start
+                    } else {
+                        TickDur::ZERO
+                    };
+                    self.update(id, |item| {
+                        item.start = new_start;
+                        item.len = len;
+                        item.offset += skipped;
+                    })?;
+                }
+                _ => self.take_out(id)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes every gap on a lane; see [`Command::CloseGaps`](super::Command).
+    /// The gaps are found first and closed from the last to the first, so
+    /// the places the earlier ones are read at have not moved yet; each is
+    /// a ripple, which is what carries the other lanes along on a linked
+    /// main lane.
+    pub(crate) fn close_gaps(&mut self, lane: LaneId, keep: &[ItemId]) -> Result<(), CommandError> {
+        let sequence = self.sequence_of(lane)?;
+        let main = lanes(self.d, sequence).first() == Some(&lane);
+        let on: Vec<(ItemId, Tick, Tick)> = self.d.items.index().on_lane(lane).collect();
+        let Some(&(_, first, _)) = on.first() else {
+            return Ok(());
+        };
+        let mut edge = if main { Tick::ZERO } else { first };
+        let mut gaps: Vec<(Tick, TickDur)> = Vec::new();
+        for &(_, start, end) in &on {
+            if start > edge {
+                gaps.push((start, edge - start));
+            }
+            edge = edge.max(end);
+        }
+        for &(at, by) in gaps.iter().rev() {
+            self.ripple(lane, at, by, true, keep)?;
+        }
+        self.out.count = Some(gaps.len());
         Ok(())
     }
 

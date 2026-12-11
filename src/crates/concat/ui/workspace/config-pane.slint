@@ -150,11 +150,15 @@ export component ConfigPane inherits Rectangle {
     in property <[AppliedParamData]> transition-knobs;
     in property <[TransitionChoiceData]> transition-choices;
     property <bool> on-transition: root.transition.present && !root.has-selection;
-    /// The captions' own inspector is up: the Library is on its Captions
-    /// page and what is selected, if anything, is a caption.
-    property <bool> caption-mode: CaptionList.inspecting && !root.on-transition
-        && (!root.has-selection || CaptionList.on-caption);
-    /// 0 the caption list, 1 the selected caption's text.
+    /// The captions' own inspector is up: when a caption clip is selected,
+    /// when any text clip is selected while the timeline has captions, or when
+    /// the Library is on its Captions page with nothing else selected.
+    property <bool> caption-mode: !root.on-transition && (
+        (CaptionList.inspecting && (!root.has-selection || CaptionList.on-caption))
+        || CaptionList.on-caption
+        || (root.is-text && CaptionList.total-count > 0)
+    );
+    /// 0 the caption list ("Chú thích"), 1 the selected caption's text ("Văn bản").
     property <int> caption-tab: 0;
     property <bool> caption-list-shown: root.caption-mode && (root.caption-tab == 0 || !root.has-selection);
     in property <string> project-name: I18n.t("common.untitledProject");
@@ -743,13 +747,10 @@ export component ConfigPane inherits Rectangle {
 
                 if !root.has-selection: Rectangle { horizontal-stretch: 1; }
 
-                if root.has-selection: VerticalLayout {
-                    alignment: center;
-                    SegmentedControl {
-                        tabs: true;
-                        options: [I18n.t("captions.captionList"), I18n.t("common.text")];
-                        current <=> root.caption-tab;
-                    }
+                if root.has-selection: SectionTabs {
+                    options: [I18n.t("captions.captionList"), I18n.t("common.text")];
+                    icons: [Glyph.captions, Glyph.text-mark];
+                    current <=> root.caption-tab;
                 }
 
                 VerticalLayout {
@@ -769,8 +770,8 @@ export component ConfigPane inherits Rectangle {
             padding: 0px;
 
             PaneScroll {
-                if CaptionList.rows.length > 0: CaptionListSection { first: true; }
-                if CaptionList.rows.length == 0: VerticalLayout {
+                if CaptionList.total-count > 0: CaptionListSection { first: true; }
+                if CaptionList.total-count == 0: VerticalLayout {
                     padding: Theme.pad;
                     spacing: 6px;
                     Text {

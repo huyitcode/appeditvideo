@@ -53,6 +53,11 @@ pub struct VideoStream {
     /// B-frames. A scrub reads them to find the nearest picture it can
     /// show at once; see `ReaderPool::frame_nearest`.
     pub keyframes: std::sync::Arc<[Rational]>,
+    /// How long the picture alone runs, as the stream states it - the
+    /// container's own duration is the longest of its streams, and a
+    /// recorder's sound usually runs a few frames past the last picture.
+    /// `None` where the stream states none.
+    pub duration: Option<Rational>,
 }
 
 /// What an audio stream looks like.
@@ -225,6 +230,14 @@ fn video_stream(
             _ => Signal::Sdr,
         }
     };
+    let duration = {
+        let ticks = stream.duration();
+        let base = stream.time_base();
+        let (num, den) = (i64::from(base.numerator()), i64::from(base.denominator()));
+        (ticks > 0 && num > 0 && den > 0)
+            .then(|| ticks.checked_mul(num).map(|top| Rational::new(top, den)))
+            .flatten()
+    };
     Ok(VideoStream {
         index: stream.index() as u32,
         codec: parameters.id().name().to_owned(),
@@ -235,6 +248,7 @@ fn video_stream(
         color_range: ColorRange::from_ffmpeg(ffmpeg::color::Range::from(range)),
         signal,
         keyframes: keyframes(stream, origin),
+        duration,
     })
 }
 

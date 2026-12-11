@@ -77,7 +77,9 @@ pub fn join_video(parts: &[Part], output: &Path) -> Result<()> {
             detail: "there are no parts to join".into(),
         });
     }
-    let mut inputs = Vec::with_capacity(parts.len());
+    // Pass 1: validate every part's stream shape sequentially (at most one
+    // input file open at once) so multi-hour exports with hundreds/thousands
+    // of parts never hit Windows' 512 open-file-handle limit.
     let mut shape = None;
     for part in parts {
         let input = ffmpeg::format::input(&part.path)
@@ -110,38 +112,56 @@ pub fn join_video(parts: &[Part], output: &Path) -> Result<()> {
             }
             Some(_) => {}
         }
-        let (index, time_base) = (stream.index(), stream.time_base());
-        inputs.push((input, index, time_base));
     }
 
     let mut out =
         ffmpeg::format::output(output).map_err(|error| ffi::fail("create", output, error))?;
-    {
-        let (input, index, time_base) = &inputs[0];
-        let stream = input.stream(*index).expect("the stream found above");
+    let first_time_base = {
+        let first_in = ffmpeg::format::input(&parts[0].path)
+            .map_err(|error| ffi::fail("open", &parts[0].path, error))?;
+        let stream = first_in
+            .streams()
+            .best(ffmpeg::media::Type::Video)
+            .ok_or_else(|| Error::NoVideoStream {
+                path: parts[0].path.clone(),
+            })?;
+        let time_base = stream.time_base();
         let mut added = out
             .add_stream(encoder::find(ffmpeg::codec::Id::None))
             .map_err(|error| ffi::fail("add stream", output, error))?;
         // The first part's parameters, its tag with them: an HEVC
         // picture stays hvc1, which Apple's players need.
         added.set_parameters(stream.parameters());
-        added.set_time_base(*time_base);
+        added.set_time_base(time_base);
         if let Some(mode) = stream.metadata().get("alpha_mode") {
             added.metadata_mut().set("alpha_mode", mode);
         }
-    }
+        time_base
+    };
     out.write_header()
         .map_err(|error| ffi::fail("write header", output, error))?;
     let to = out
         .stream(0)
         .map(|stream| stream.time_base())
-        .unwrap_or(inputs[0].2);
+        .unwrap_or(first_time_base);
 
+    // Pass 2: stream-copy one part at a time into the output.
     // The last decode time written, in the output's ticks: a part's first
     // packets may decode before its start (a B-frame encoder's lead), and
     // a muxer refuses a decode time that does not move forward.
     let mut last_dts: Option<i64> = None;
-    for ((mut input, index, from), part) in inputs.into_iter().zip(parts) {
+    for part in parts {
+        let mut input = ffmpeg::format::input(&part.path)
+            .map_err(|error| ffi::fail("open", &part.path, error))?;
+        let (index, from) = {
+            let stream = input
+                .streams()
+                .best(ffmpeg::media::Type::Video)
+                .ok_or_else(|| Error::NoVideoStream {
+                    path: part.path.clone(),
+                })?;
+            (stream.index(), stream.time_base())
+        };
         let shift = ticks_of(part.start, to);
         for item in input.packets() {
             let (stream, mut packet) =

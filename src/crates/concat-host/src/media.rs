@@ -95,6 +95,11 @@ pub struct VideoStreamInfo {
     /// What the picture was recorded in: HLG or PQ for HDR, absent for SDR.
     #[serde(skip_serializing_if = "ColorSpace::is_sdr")]
     pub color_space: ColorSpace,
+    /// How long the picture alone runs, in seconds, when the stream says:
+    /// what a clip of the file is as long as, where the sound only runs a
+    /// few frames past it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
 }
 
 /// An audio stream, as the UI sees it.
@@ -160,10 +165,48 @@ pub struct MediaSummary {
     pub audio_tracks: Vec<AudioStreamInfo>,
 }
 
+/// How much longer than its picture a file's container may run, in
+/// seconds, and the length is still the picture's: a recorder's sound
+/// runs a few frames past the last picture. Past it the sound is worth
+/// keeping whole, and the container's length stands.
+const SOUND_OVERHANG: f64 = 0.5;
+
 impl MediaSummary {
+    /// How long a clip of the file lasts, in seconds.
+    ///
+    /// The container states the longest of its streams, so for footage
+    /// whose sound outlasts its picture by a few milliseconds - nearly
+    /// every phone and screen recording and every download - it is a
+    /// fraction of a frame longer than the last picture, and each clip
+    /// placed is rounded up to a whole frame by the player: a hundred and
+    /// ninety-five episodes ran ten seconds longer than the same episodes
+    /// in CapCut, which measures the picture. So footage is as long as its
+    /// picture, in whole frames of its own rate, whenever the container
+    /// holds no more than [`SOUND_OVERHANG`] beyond it; sound alone, and a
+    /// file whose sound outlasts its picture by more, are the container's.
+    fn footage_seconds(&self) -> Option<f64> {
+        let container = self.duration;
+        if self.kind != FileKind::Video {
+            return container;
+        }
+        let picture = self.video.as_ref().and_then(|video| {
+            let seconds = video.duration.filter(|seconds| *seconds > 0.0)?;
+            let (num, den) = video.frame_rate_fraction.split_once('/')?;
+            let fps = num.trim().parse::<f64>().ok()? / den.trim().parse::<f64>().ok()?;
+            (fps.is_finite() && fps > 0.0).then(|| (seconds * fps).round().max(1.0) / fps)
+        });
+        match (container, picture) {
+            (Some(whole), Some(picture)) if (-0.1..SOUND_OVERHANG).contains(&(whole - picture)) => {
+                Some(picture)
+            }
+            (None, Some(picture)) => Some(picture),
+            (container, _) => container,
+        }
+    }
+
     /// The bin entry this file becomes, named after its basename.
-    /// A still has no length; footage and sound the container's, when it
-    /// states one.
+    /// A still has no length; footage the length of its picture, and sound
+    /// the container's, when it states one.
     pub fn to_new_media(&self) -> concat_doc::model::Media {
         let has_sound = self.audio.is_some() && self.kind != FileKind::Image;
         let rate = self.video.as_ref().and_then(|video| {
@@ -188,7 +231,7 @@ impl MediaSummary {
             length: match self.kind {
                 FileKind::Image => None,
                 FileKind::Video | FileKind::Audio => self
-                    .duration
+                    .footage_seconds()
                     .and_then(concat_doc::Tick::from_display_seconds)
                     .and_then(|end| concat_doc::TickLen::try_from(end.get()).ok()),
             },
@@ -278,6 +321,7 @@ impl From<concat_media::MediaInfo> for MediaSummary {
                     video.frame_rate.fps().denominator()
                 ),
                 color_range: video.color_range.map(|range| range.name().to_owned()),
+                duration: video.duration.map(|seconds| seconds.as_f64()),
                 color_space: match video.signal {
                     Signal::Hlg => ColorSpace::Hlg,
                     Signal::Pq => ColorSpace::Pq,
@@ -1134,10 +1178,60 @@ mod tests {
                 color_range: None,
                 signal: Signal::Sdr,
                 keyframes: std::sync::Arc::from([]),
+                duration: None,
             }),
             audio: None,
             audio_streams: Vec::new(),
         }
+    }
+
+    /// A thirty-frame-a-second file the way the probe reports one whose
+    /// sound runs past its picture: `picture` and `whole` in seconds.
+    fn footage(whole: f64, picture: Option<f64>) -> MediaSummary {
+        MediaSummary {
+            path: "/clip.mp4".to_owned(),
+            duration: Some(whole),
+            kind: FileKind::Video,
+            video: Some(VideoStreamInfo {
+                index: 0,
+                codec: "h264".to_owned(),
+                width: 1920,
+                height: 1080,
+                frame_rate: 30.0,
+                frame_rate_fraction: "30/1".to_owned(),
+                color_range: None,
+                color_space: Default::default(),
+                duration: picture,
+            }),
+            audio: None,
+            audio_tracks: Vec::new(),
+        }
+    }
+
+    /// A clip is as long as its picture, in whole frames, not as the
+    /// container's longest stream: 408.1379 s of container over 408.1333 s
+    /// of picture is 12244 frames, which is what CapCut places - and a
+    /// hundred and ninety-five of them were ten seconds apart.
+    #[test]
+    fn footage_is_as_long_as_its_picture_in_whole_frames() {
+        let seconds = |summary: MediaSummary| {
+            summary
+                .to_new_media()
+                .length
+                .map(|length| concat_doc::TickDur::from(length).display_seconds())
+        };
+        let got = seconds(footage(408.137_937, Some(408.133_333))).expect("a length");
+        assert!((got - 12_244.0 / 30.0).abs() < 1e-6, "{got}");
+        // A picture that states 0.02 s past the grid is the nearest frame.
+        let got = seconds(footage(385.219_002, Some(385.2))).expect("a length");
+        assert!((got - 11_556.0 / 30.0).abs() < 1e-6, "{got}");
+        // Sound a second past the picture is kept whole.
+        assert_eq!(seconds(footage(11.0, Some(10.0))), seconds(footage(11.0, None)));
+        let kept = seconds(footage(11.0, Some(10.0))).expect("a length");
+        assert!((kept - 11.0).abs() < 1e-6, "{kept}");
+        // A stream that states no length leaves the container's.
+        let kept = seconds(footage(5.5, None)).expect("a length");
+        assert!((kept - 5.5).abs() < 1e-6, "{kept}");
     }
 
     /// FFmpeg's `image2` demuxer, which reads JPEGs, states the one frame's

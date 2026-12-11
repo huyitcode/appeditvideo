@@ -35,10 +35,19 @@ impl Studio {
             return;
         };
         let project_path = session.path().to_owned();
-        // With proxies on in Settings, a file larger than HD gets a proxy
-        // for playback and the filmstrips, written once on the scheduler's
-        // proxy lane; see concat_host::proxy. Asked once per file per
-        // project. Off, the default, nothing is written.
+        // Only prepare scrub copies (proxies), video filmstrips, and video
+        // waveforms for media actually placed on a timeline so importing
+        // hundreds of clips into the bin never queues hours of work up front.
+        // Uses the `by_media` index in O(bin * log N) so 20,000+ captions are
+        // never scanned.
+        let on_timeline: HashSet<MediaId> = doc_view::bin(self.doc())
+            .map(|(id, _)| id)
+            .filter(|&id| self.doc().items.index().using_media(id).next().is_some())
+            .collect();
+        // With proxies on in Settings, a video placed on a timeline gets a
+        // proxy for playback and the filmstrips, written once on the
+        // scheduler's proxy lane; see concat_host::proxy. Asked once per file
+        // per project.
         type Unproxied = (
             String,
             String,
@@ -49,7 +58,11 @@ impl Studio {
         );
         let unproxied: Vec<Unproxied> = doc_view::bin(self.doc())
             .filter(|_| self.prefs.scrub_copies())
-            .filter(|(_, item)| item.kind == model::MediaKind::Video && !item.placeholder)
+            .filter(|(id, item)| {
+                item.kind == model::MediaKind::Video
+                    && !item.placeholder
+                    && on_timeline.contains(id)
+            })
             .map(|(id, item)| (id.to_string(), item))
             .filter(|(id, _)| !self.proxied.contains(id))
             .filter_map(|(id, item)| {
@@ -89,6 +102,8 @@ impl Studio {
             /// The levels the file is read as, so the filmstrip reads the
             /// proxy written for that reading.
             range: Option<concat_media::ColorRange>,
+            /// Whether this media item is currently placed on any timeline.
+            placed: bool,
         }
         let doc = self.doc();
         let want_of = |id: MediaId, item: &model::Media, stream: Option<u32>| Want {
@@ -99,43 +114,51 @@ impl Studio {
             duration: item.length.map(doc_view::len_secs),
             stream,
             range: item.range.as_ref().and_then(concat_export::engine_range),
+            placed: on_timeline.contains(&id),
         };
         let mut wanted: Vec<Want> = doc_view::bin(doc)
             .filter(|(_, item)| !item.placeholder && !item.path.is_empty())
             .filter(|(id, item)| {
-                self.missing_art(&id.to_string(), &item.kind, item.has_sound)
-                    .any()
+                self.missing_art(
+                    &id.to_string(),
+                    &item.kind,
+                    item.has_sound,
+                    on_timeline.contains(id),
+                )
+                .any()
             })
             .map(|(id, item)| want_of(id, item, None))
             .collect();
         // The other streams clips have chosen, once each, on every
-        // timeline.
+        // timeline (indexed via `by_media` so caption items are skipped).
         let mut asked: HashSet<String> = HashSet::new();
-        for (_, clip) in doc.items.iter() {
-            let Content::Media(cut) = &clip.content else {
-                continue;
-            };
-            let Some(stream) = cut.stream else {
-                continue;
-            };
-            let Some(item) = doc_view::media(doc, cut.media) else {
-                continue;
-            };
+        for (media_id, item) in doc_view::bin(doc) {
             if item.placeholder
                 || item.path.is_empty()
                 || !(item.kind == model::MediaKind::Audio || item.has_sound)
             {
                 continue;
             }
-            let key = art_key(&cut.media.to_string(), Some(stream));
-            if self.peaks.contains_key(&key)
-                || self.art_pending.contains(&key)
-                || self.art_failed.contains(&key)
-                || !asked.insert(key)
-            {
-                continue;
+            for clip_id in doc.items.index().using_media(media_id) {
+                let Some(clip) = doc.items.get(clip_id) else {
+                    continue;
+                };
+                let Content::Media(cut) = &clip.content else {
+                    continue;
+                };
+                let Some(stream) = cut.stream else {
+                    continue;
+                };
+                let key = art_key(&cut.media.to_string(), Some(stream));
+                if self.peaks.contains_key(&key)
+                    || self.art_pending.contains(&key)
+                    || self.art_failed.contains(&key)
+                    || !asked.insert(key)
+                {
+                    continue;
+                }
+                wanted.push(want_of(cut.media, item, Some(stream)));
             }
-            wanted.push(want_of(cut.media, item, Some(stream)));
         }
         // Each piece of art is a job of its own, on the scheduler's lane
         // for it (see host.rs): the cards' pictures first and on every
@@ -152,6 +175,7 @@ impl Studio {
                 duration,
                 stream,
                 range,
+                placed,
             } = want;
             let project = project_path.clone();
 
@@ -168,7 +192,7 @@ impl Studio {
             // starting a decoder. Peaks already have their own disk cache in
             // concat-media; thumbnails and filmstrips are what used to be
             // recreated on every project open.
-            let mut missing = self.missing_art(&id, &kind, has_audio);
+            let mut missing = self.missing_art(&id, &kind, has_audio, placed);
             if missing.poster || missing.strip {
                 let cached = cached_media_art(&project_path, &id, &path, kind.clone());
                 if let Some(image) = cached.thumbnail {
@@ -177,7 +201,7 @@ impl Studio {
                 if let Some(strip) = cached.strip {
                     self.strips.insert(id.clone(), strip.into());
                 }
-                missing = self.missing_art(&id, &kind, has_audio);
+                missing = self.missing_art(&id, &kind, has_audio, placed);
             }
 
             if missing.poster {
@@ -244,6 +268,7 @@ impl Studio {
         id: &str,
         kind: &model::MediaKind,
         has_audio: bool,
+        on_timeline: bool,
     ) -> MissingArt {
         let open = |key: &str| !self.art_pending.contains(key) && !self.art_failed.contains(key);
         MissingArt {
@@ -252,9 +277,10 @@ impl Studio {
                     || (*kind == model::MediaKind::Image && !self.strips.contains_key(id)))
                 && open(&poster_key(id)),
             strip: *kind == model::MediaKind::Video
+                && on_timeline
                 && !self.strips.contains_key(id)
                 && open(&strip_key(id)),
-            peaks: (*kind == model::MediaKind::Audio || has_audio)
+            peaks: (*kind == model::MediaKind::Audio || (has_audio && on_timeline))
                 && !self.peaks.contains_key(id)
                 && open(&art_key(id, None)),
         }
@@ -298,41 +324,60 @@ impl Studio {
         }
         let mut shown: HashSet<String> = HashSet::new();
         let mut wanted: Vec<Want> = Vec::new();
-        for (_, clip) in doc_view::items(self.doc()) {
-            if self.kind(clip) != Kind::Video {
+        // Only inspect video clips near the visible timeline window, skipping
+        // caption lanes completely so pointer-rate calls stay O(lanes * log N).
+        let span_ticks = self.lanes.published_span().map(|(from, to)| {
+            (
+                doc_view::tick(f64::from((from - 1.0).max(0.0))),
+                doc_view::tick(f64::from((to + 1.0).max(1.0))),
+            )
+        });
+        for lane_id in doc_view::lanes(self.doc()) {
+            if doc_view::lane(self.doc(), lane_id).is_some_and(|lane| lane.captions.is_some()) {
                 continue;
             }
-            let Some(media) = doc_view::media_id(clip) else {
-                continue;
+            let clips: Vec<(ItemId, &Item)> = match span_ticks {
+                Some((from_t, to_t)) => {
+                    doc_view::on_lane_overlapping(self.doc(), lane_id, from_t, to_t)
+                }
+                None => doc_view::on_lane(self.doc(), lane_id).collect(),
             };
-            let Some(item) = doc_view::media(self.doc(), media) else {
-                continue;
-            };
-            if item.placeholder || item.path.is_empty() {
-                continue;
+            for (_, clip) in clips {
+                if self.kind(clip) != Kind::Video {
+                    continue;
+                }
+                let Some(media) = doc_view::media_id(clip) else {
+                    continue;
+                };
+                let Some(item) = doc_view::media(self.doc(), media) else {
+                    continue;
+                };
+                if item.placeholder || item.path.is_empty() {
+                    continue;
+                }
+                let Some((start, span, duration)) = self.cut_of(clip) else {
+                    continue;
+                };
+                let Some((level, cell)) = strip_window(start, span, duration) else {
+                    continue;
+                };
+                let id = media.to_string();
+                let key = window_key(&id, level, cell);
+                if !shown.insert(key.clone())
+                    || self.windows.contains_key(&key)
+                    || self.window_pending.contains(&key)
+                {
+                    continue;
+                }
+                wanted.push(Want {
+                    key,
+                    id,
+                    path: item.path.clone(),
+                    level,
+                    cell,
+                    duration,
+                });
             }
-            let Some((start, span, duration)) = self.cut_of(clip) else {
-                continue;
-            };
-            let Some((level, cell)) = strip_window(start, span, duration) else {
-                continue;
-            };
-            let id = media.to_string();
-            let key = window_key(&id, level, cell);
-            if !shown.insert(key.clone())
-                || self.windows.contains_key(&key)
-                || self.window_pending.contains(&key)
-            {
-                continue;
-            }
-            wanted.push(Want {
-                key,
-                id,
-                path: item.path.clone(),
-                level,
-                cell,
-                duration,
-            });
         }
         if self.windows.len() > WINDOWS_KEPT {
             self.windows.retain(|key, _| shown.contains(key));

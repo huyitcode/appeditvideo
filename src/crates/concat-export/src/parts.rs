@@ -27,10 +27,15 @@ use concat_media::{Encoder, Error};
 
 use crate::{Drawn, Writer};
 
-/// How long a part runs. Long enough that opening an encoder for each
-/// costs nothing that shows; short enough that an export that stops loses
-/// at most this much of its work.
+/// How long a part runs for moderate exports (2–30 minutes). Longer exports
+/// scale up (2 min from 30 min, 5 min from 2 hours) so a 20-hour film opens
+/// the hardware encoder ~240 times instead of 2,400 times while still losing
+/// at most a few minutes on interruption.
 const PART_SECONDS: i64 = 30;
+const MEDIUM_PART_SECONDS: i64 = 120;
+const LONG_PART_SECONDS: i64 = 300;
+const MEDIUM_EXPORT_SECONDS: f64 = 30.0 * 60.0;
+const LONG_EXPORT_SECONDS: f64 = 2.0 * 3600.0;
 
 /// Under this, an export is written whole: a failure costs little, and
 /// nothing about its file changes.
@@ -57,10 +62,18 @@ pub(crate) fn ranges(total: i64, rate: FrameRate, part_frames: Option<i64>) -> V
     let size = match part_frames {
         Some(frames) => frames.max(1),
         None => {
-            if (total as f64) < fps * WHOLE_UNDER_SECONDS as f64 {
+            let seconds = total as f64 / fps;
+            if seconds < WHOLE_UNDER_SECONDS as f64 {
                 return std::iter::once(0..total).collect();
             }
-            ((fps * PART_SECONDS as f64).round() as i64).max(1)
+            let part_secs = if seconds >= LONG_EXPORT_SECONDS {
+                LONG_PART_SECONDS
+            } else if seconds >= MEDIUM_EXPORT_SECONDS {
+                MEDIUM_PART_SECONDS
+            } else {
+                PART_SECONDS
+            };
+            ((fps * part_secs as f64).round() as i64).max(1)
         }
     };
     (0..total)
@@ -460,6 +473,23 @@ mod tests {
         // Another export's manifest counts for nothing.
         assert_eq!(finished(&folder, "mp4", "that", 5), 0);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn multi_hour_exports_use_larger_parts_to_avoid_thousands_of_encoder_reopens() {
+        let rate = FrameRate::THIRTY;
+        // 1 hour -> 2-minute parts (30 parts).
+        let one_hour = ranges(30 * 3600, rate, None);
+        assert_eq!(one_hour.len(), 30);
+        assert_eq!(one_hour[0], 0..30 * 120);
+        // 20 hours -> 5-minute parts (240 parts, not 2,400).
+        let twenty_hours = ranges(30 * 20 * 3600, rate, None);
+        assert_eq!(twenty_hours.len(), 240);
+        assert_eq!(twenty_hours[0], 0..30 * 300);
+        assert_eq!(twenty_hours.last().unwrap().end, 30 * 20 * 3600);
+        for pair in twenty_hours.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
     }
 
     #[test]

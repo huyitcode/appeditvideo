@@ -419,6 +419,12 @@ pub struct Track {
     /// When false the track is skipped entirely while rendering.
     pub enabled: bool,
     clips: Vec<ClipId>,
+    /// True while `clips` are in non-overlapping, time-sorted order
+    /// (`prev.range().end() <= next.start`), enabling O(log N) binary search
+    /// in [`Timeline::clip_on_track_at`].
+    sorted_disjoint: bool,
+    /// End time of the last clip appended while `sorted_disjoint` holds.
+    last_end: Option<Rational>,
 }
 
 impl Track {
@@ -429,6 +435,8 @@ impl Track {
             kind,
             enabled: true,
             clips: Vec::new(),
+            sorted_disjoint: true,
+            last_end: None,
         }
     }
 
@@ -520,12 +528,18 @@ impl Timeline {
         // Insert into the clip arena only once we know the track is real,
         // otherwise a stale handle leaks an orphaned clip.
         self.tracks.get(track)?;
+        let clip_start = clip.start;
+        let clip_end = clip.range().end();
         let id = self.clips.insert(clip);
-        self.tracks
-            .get_mut(track)
-            .expect("checked above")
-            .clips
-            .push(id);
+        let lane = self.tracks.get_mut(track).expect("checked above");
+        if lane.sorted_disjoint {
+            if lane.last_end.is_some_and(|prev| clip_start < prev) {
+                lane.sorted_disjoint = false;
+            } else {
+                lane.last_end = Some(clip_end);
+            }
+        }
+        lane.clips.push(id);
         Some(id)
     }
 
@@ -536,6 +550,12 @@ impl Timeline {
 
     /// Mutably borrows a clip.
     pub fn clip_mut(&mut self, id: ClipId) -> Option<&mut Clip> {
+        // The caller may change `start` or `duration`, invalidating sorted order.
+        if self.clips.contains(id) {
+            for (_, track) in self.tracks.iter_mut() {
+                track.sorted_disjoint = false;
+            }
+        }
         self.clips.get_mut(id)
     }
 
@@ -543,7 +563,15 @@ impl Timeline {
     pub fn remove_clip(&mut self, id: ClipId) -> Option<Clip> {
         let clip = self.clips.remove(id)?;
         for (_, track) in self.tracks.iter_mut() {
+            let before = track.clips.len();
             track.clips.retain(|&other| other != id);
+            if track.sorted_disjoint && track.clips.len() != before {
+                track.last_end = track
+                    .clips
+                    .last()
+                    .and_then(|&last| self.clips.get(last))
+                    .map(|c| c.range().end());
+            }
         }
         Some(clip)
     }
@@ -559,6 +587,17 @@ impl Timeline {
     /// last-added one wins, which matches what you see after a paste.
     pub fn clip_on_track_at(&self, track: TrackId, time: Rational) -> Option<ClipId> {
         let track = self.tracks.get(track)?;
+        if track.sorted_disjoint {
+            let idx = track
+                .clips
+                .partition_point(|&id| self.clips.get(id).is_some_and(|clip| clip.start <= time));
+            let id = *track.clips.get(idx.checked_sub(1)?)?;
+            return self
+                .clips
+                .get(id)
+                .is_some_and(|clip| clip.contains(time))
+                .then_some(id);
+        }
         track
             .clips
             .iter()
@@ -813,5 +852,48 @@ mod tests {
         );
         assert_eq!(orphan, None);
         assert_eq!(timeline.clip_count(), 0);
+    }
+
+    #[test]
+    fn sorted_disjoint_track_binary_search_matches_edges_and_gaps() {
+        let mut timeline = Timeline::hd();
+        let track = timeline.add_track(Track::new("Captions", TrackKind::Video));
+        let mut ids = Vec::new();
+        for i in 0..200_i64 {
+            // Clips at [i*3, i*3 + 2), leaving a 1s gap between each.
+            let id = timeline
+                .add_clip(
+                    track,
+                    Clip::new(MediaRef::new("cap.png"), seconds(i * 3), seconds(2)),
+                )
+                .expect("track exists");
+            ids.push(id);
+        }
+        assert_eq!(timeline.clip_on_track_at(track, seconds(0)), Some(ids[0]));
+        assert_eq!(timeline.clip_on_track_at(track, seconds(1)), Some(ids[0]));
+        assert_eq!(timeline.clip_on_track_at(track, seconds(2)), None);
+        assert_eq!(
+            timeline.clip_on_track_at(track, seconds(199 * 3)),
+            Some(ids[199])
+        );
+        assert_eq!(timeline.clip_on_track_at(track, seconds(199 * 3 + 2)), None);
+
+        // Removing a clip preserves binary search for neighbors.
+        timeline.remove_clip(ids[100]);
+        assert_eq!(timeline.clip_on_track_at(track, seconds(100 * 3)), None);
+        assert_eq!(
+            timeline.clip_on_track_at(track, seconds(101 * 3)),
+            Some(ids[101])
+        );
+
+        // Overlapping clip falls back to last-added-wins semantics.
+        let top = timeline
+            .add_clip(
+                track,
+                Clip::new(MediaRef::new("over.png"), seconds(0), seconds(10)),
+            )
+            .expect("track exists");
+        assert_eq!(timeline.clip_on_track_at(track, seconds(1)), Some(top));
+        assert_eq!(timeline.clip_on_track_at(track, seconds(2)), Some(top));
     }
 }

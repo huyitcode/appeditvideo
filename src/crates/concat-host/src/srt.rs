@@ -133,19 +133,30 @@ pub fn write(cues: &[Cue]) -> String {
     out
 }
 
-/// Cues as captions where the file times them, the empty ones left out.
-/// A cue shorter than a clip can be gets the shortest a clip is.
+/// Cues as captions where the file times them, leaving out empty cues,
+/// zero- or negative-length cues (`end <= start`), and duplicate cues that
+/// start at the exact same timestamp as an earlier valid cue so none are
+/// stretched or pushed into later gaps.
 pub fn to_captions(cues: Vec<Cue>) -> Vec<concat_doc::commands::Cue> {
+    let mut seen_starts = std::collections::HashSet::new();
     cues.into_iter()
-        .filter(|cue| !cue.text.trim().is_empty())
-        .map(|cue| concat_doc::commands::Cue {
-            start: cue.start,
-            len: (cue.end - cue.start)
-                .to_len()
-                .unwrap_or(concat_doc::commands::MIN_LEN),
-            words: cue.text.trim().to_owned(),
-            times: Vec::new(),
-            heard: None,
+        .filter_map(|cue| {
+            let words = cue.text.trim();
+            if words.is_empty() {
+                return None;
+            }
+            let start = cue.start.max(Tick::ZERO);
+            let len = (cue.end - start).to_len()?;
+            if !seen_starts.insert(start) {
+                return None;
+            }
+            Some(concat_doc::commands::Cue {
+                start,
+                len,
+                words: words.to_owned(),
+                times: Vec::new(),
+                heard: None,
+            })
         })
         .collect()
 }
@@ -211,5 +222,25 @@ mod tests {
         assert!(parse("not subtitles at all\n\nreally").is_empty());
         assert!(parse("").is_empty());
         assert!(parse("1\n00:00:xx,000 --> 00:00:01,000\nNo\n").is_empty());
+    }
+
+    #[test]
+    fn to_captions_drops_zero_length_and_duplicate_start_cues() {
+        let cues = parse(
+            "9969\n04:58:45,061 --> 04:58:45,101\nshort valid\n\n\
+             9970\n04:58:45,101 --> 04:58:45,101\nzero 1\n\n\
+             9971\n04:58:45,101 --> 04:58:45,101\nzero 2\n\n\
+             9972\n04:58:45,101 --> 04:58:45,000\nnegative\n\n\
+             9973\n04:58:45,101 --> 04:58:47,000\nreal cue at same ts\n\n\
+             9974\n04:58:45,101 --> 04:58:48,000\nduplicate valid start\n",
+        );
+        let captions = to_captions(cues);
+        assert_eq!(captions.len(), 2);
+        assert_eq!(captions[0].words, "short valid");
+        assert_eq!(captions[0].start, ms(17_925_061));
+        assert_eq!(captions[0].len.dur(), ms(40) - Tick::ZERO);
+        assert_eq!(captions[1].words, "real cue at same ts");
+        assert_eq!(captions[1].start, ms(17_925_101));
+        assert_eq!(captions[1].len.dur(), ms(1899) - Tick::ZERO);
     }
 }

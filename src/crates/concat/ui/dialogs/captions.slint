@@ -178,18 +178,31 @@ export component CaptionStyleGrid inherits Rectangle {
 /// One caption in the caption list.
 export struct CaptionRowData {
     id: string,
-    /// Where it starts, as the timeline's clock reads it.
+    /// 1-based line number across all captions (e.g. "26918").
+    number: string,
+    /// Where it starts, formatted as HH:MM:SS,mmm matching SubRip.
     time: string,
     text: string,
     selected: bool,
 }
 
 /// The caption list: every caption of the timeline showing, edited in
-/// place. A global, as the style search is, so the Library page and the
-/// phone's sheet read one list without it being handed down through
-/// every layer between.
+/// place. A global, as the style search is, so the Inspector, the Library
+/// page and the phone's sheet read one list without it being handed down
+/// through every layer between.
 export global CaptionList {
     in property <[CaptionRowData]> rows;
+    /// Total number of captions on the active timeline.
+    in property <int> total-count;
+    /// Total / match count pill text (e.g. "Tổng: 26.921 phụ đề").
+    in property <string> count-badge;
+    /// Active line number badge (e.g. "#26918"), empty when none.
+    in property <string> active-badge;
+    /// Quick search text or 1-based line number typed in the search bar.
+    in-out property <string> query;
+    /// Row index on the current page to scroll into view when `scroll-token` changes.
+    in property <int> scroll-row: -1;
+    in property <int> scroll-token: 0;
     /// The desk's Library is on its Captions page: the inspector beside it
     /// is the captions' own while it is, the list in it.
     in property <bool> inspecting;
@@ -222,19 +235,54 @@ export global CaptionList {
     callback nudge(seconds: float);
     /// The word at the caret marked as a keyword, or not.
     callback keyword(row: int, caret: int);
+    /// Pager state when there are more captions than one page holds.
+    in property <bool> show-pager;
+    in property <bool> has-prev;
+    in property <bool> has-next;
+    in property <string> page-info;
+    callback prev-page();
+    callback next-page();
+    callback jump-to-playhead();
+    /// Quick search or line-number input changed.
+    callback query-changed(text: string);
+    /// Enter pressed in the quick search input.
+    callback query-submitted(text: string);
+    /// Header `#26918` badge clicked: jump & scroll to the active caption.
+    callback jump-to-active();
+    /// `+` button clicked on a row: add a new caption right after it.
+    callback add-after(id: string);
+    /// Trash button clicked on a row: delete that single caption.
+    callback delete-row(id: string);
 }
 
-/// One row: where the caption starts, and its words to edit.
+/// One row: line number, timestamp, editable text, and quick add/delete buttons.
 component CaptionListRow inherits Rectangle {
     in property <CaptionRowData> caption;
     in property <int> index;
 
-    property <bool> lit: touch.has-hover;
+    property <bool> lit: touch.has-hover || add-touch.has-hover || del-touch.has-hover;
     background: root.caption.selected ? Theme.accent-soft
         : root.lit ? Theme.field-hover
         : transparent;
-    border-radius: Theme.r;
-    min-height: words.preferred-height + 12px;
+    min-height: Math.max(words.preferred-height + 18px, 48px);
+
+    // Left accent strip on the active row.
+    if root.caption.selected: Rectangle {
+        x: 0;
+        y: 0;
+        width: 3px;
+        height: parent.height;
+        background: Theme.accent;
+    }
+
+    // Subtle hairline between rows.
+    Rectangle {
+        x: 0;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.line;
+    }
 
     touch := TouchArea {
         pointer-event(event) => {
@@ -246,168 +294,505 @@ component CaptionListRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        padding-top: 6px;
-        padding-bottom: 6px;
+        padding-left: 10px;
+        padding-right: 6px;
+        padding-top: 7px;
+        padding-bottom: 7px;
         spacing: 10px;
 
-        Text {
-            text: root.caption.time;
-            color: Theme.fg-muted;
-            font-family: Theme.font-technical;
-            font-size: Theme.fs;
-            vertical-alignment: top;
-            min-width: 64px;
+        VerticalLayout {
+            width: 82px;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.caption.number;
+                color: root.caption.selected ? Theme.accent : Theme.fg;
+                font-family: Theme.font-technical;
+                font-size: Theme.fs;
+                font-weight: root.caption.selected ? Theme.weight-display : Theme.weight-title;
+            }
+
+            Text {
+                text: root.caption.time;
+                color: Theme.fg-muted;
+                font-family: Theme.font-technical;
+                font-size: Theme.fs-xs;
+            }
         }
 
-        words := TextInput {
+        VerticalLayout {
             horizontal-stretch: 1;
-            color: Theme.fg;
-            font-size: Theme.fs;
-            single-line: false;
-            wrap: word-wrap;
-            selection-background-color: Theme.accent;
-            selection-foreground-color: Theme.on-accent;
-            // Seeded from the caption, and never while it is typed in: an
-            // edit elsewhere must not yank the caret.
-            property <string> said: root.caption.text;
-            init => { self.text = self.said; }
-            changed said => {
-                if (!self.has-focus) {
-                    self.text = self.said;
+            alignment: center;
+
+            words := TextInput {
+                color: Theme.fg;
+                font-size: Theme.fs;
+                single-line: false;
+                wrap: word-wrap;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                // Seeded from the caption, and never while it is typed in: an
+                // edit elsewhere must not yank the caret. If the row switches to
+                // a different caption item (e.g. changing pages), always resync.
+                property <string> item-id: root.caption.id;
+                property <string> said: root.caption.text;
+                init => { self.text = self.said; }
+                changed item-id => {
+                    self.text = root.caption.text;
+                }
+                changed said => {
+                    if (!self.has-focus) {
+                        self.text = self.said;
+                    }
+                }
+                changed has-focus => {
+                    if (self.has-focus) {
+                        CaptionList.caret-row = root.index;
+                        CaptionList.caret = self.cursor-position-byte-offset;
+                        CaptionList.row-focused(root.index);
+                    } else if (self.text != root.caption.text) {
+                        CaptionList.text-committed(root.caption.id, self.text);
+                    }
+                }
+                changed cursor-position-byte-offset => {
+                    if (self.has-focus) {
+                        CaptionList.caret = self.cursor-position-byte-offset;
+                    }
                 }
             }
-            changed has-focus => {
-                if (self.has-focus) {
-                    CaptionList.caret-row = root.index;
-                    CaptionList.caret = self.cursor-position-byte-offset;
-                    CaptionList.row-focused(root.index);
-                } else if (self.text != root.caption.text) {
-                    CaptionList.text-committed(root.caption.id, self.text);
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: 2px;
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: Theme.r-sm;
+                    background: add-touch.has-hover ? Theme.field-hover : transparent;
+
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        glyph: Glyph.plus;
+                        size: 13px;
+                        tint: add-touch.has-hover ? Theme.fg : Theme.fg-muted;
+                    }
+
+                    add-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { CaptionList.add-after(root.caption.id); }
+                    }
                 }
-            }
-            changed cursor-position-byte-offset => {
-                if (self.has-focus) {
-                    CaptionList.caret = self.cursor-position-byte-offset;
+
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: Theme.r-sm;
+                    background: del-touch.has-hover ? Theme.danger-soft : transparent;
+
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        glyph: Glyph.trash;
+                        size: 13px;
+                        tint: del-touch.has-hover ? Theme.danger : Theme.fg-muted;
+                    }
+
+                    del-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { CaptionList.delete-row(root.caption.id); }
+                    }
                 }
             }
         }
     }
 }
 
-/// The caption list with its find and replace bar and the edits on the
-/// rows selected, or on the one holding the caret.
-export component CaptionListSection inherits DialogSection {
-    title: I18n.t("captions.captionList");
+/// The caption list panel with total/active header, quick search or line-number
+/// jump, per-row add/delete actions, paging and collapsible bulk tools.
+export component CaptionListSection inherits VerticalLayout {
+    in property <bool> first: false;
+    in property <bool> compact: false;
 
-    HorizontalLayout {
-        spacing: 6px;
-        Field {
-            value: CaptionList.find;
-            placeholder: I18n.t("captions.find");
-            edited(text) => { CaptionList.find = text; }
-        }
-        Field {
-            value: CaptionList.with;
-            placeholder: I18n.t("captions.replaceWith");
-            edited(text) => { CaptionList.with = text; }
+    property <bool> show-tools: false;
+    property <int> scroll-ping: CaptionList.scroll-token;
+    changed scroll-ping => {
+        if (CaptionList.scroll-row >= 0) {
+            flick.content-y = Math.max(
+                Math.min(0px, flick.height - flick.content-height),
+                Math.min(0px, -(CaptionList.scroll-row * 48px - flick.height / 2 + 24px))
+            );
         }
     }
 
-    HorizontalLayout {
-        spacing: 6px;
-        alignment: start;
-        Button {
-            label: I18n.t("captions.matchCase");
-            ghost: !CaptionList.match-case;
-            clicked => { CaptionList.match-case = !CaptionList.match-case; }
-        }
-        Button {
-            label: I18n.t("captions.wholeWord");
-            ghost: !CaptionList.whole-word;
-            clicked => { CaptionList.whole-word = !CaptionList.whole-word; }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        Button {
-            label: I18n.t("captions.replaceAll");
-            glyph: Glyph.search;
-            enabled: CaptionList.find != "";
-            clicked => { CaptionList.replace-all(CaptionList.find, CaptionList.with, CaptionList.match-case, CaptionList.whole-word); }
-        }
+    spacing: 0px;
+
+    if !root.first: Rectangle {
+        height: 1px;
+        background: Theme.line;
     }
 
-    Rectangle {
-        border-width: 1px;
-        border-color: Theme.line;
-        border-radius: Theme.r;
-        clip: true;
-        height: Math.min(list.preferred-height + 8px, 320px);
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 8px;
 
-        flick := Flickable {
-            x: 4px;
-            y: 4px;
-            width: parent.width - 8px;
-            height: parent.height - 8px;
-            content-height: list.preferred-height;
+        // Header: "Chú thích" + total badge pill + clickable "#26918" jump link.
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
 
-            list := VerticalLayout {
-                width: flick.width;
-                spacing: 2px;
-                for row[index] in CaptionList.rows: CaptionListRow {
-                    caption: row;
-                    index: index;
+            Text {
+                text: I18n.t("captions.captionList");
+                color: Theme.fg;
+                font-size: Theme.fs-lg;
+                font-weight: Theme.weight-title;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 22px;
+                border-radius: Theme.r-sm;
+                background: Theme.field;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+
+                    Text {
+                        text: CaptionList.count-badge;
+                        color: Theme.fg-muted;
+                        font-family: Theme.font-technical;
+                        font-size: Theme.fs-sm;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if CaptionList.active-badge != "": Rectangle {
+                height: 22px;
+                border-radius: Theme.r-sm;
+                background: active-touch.has-hover ? Theme.accent-soft : transparent;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+
+                    Text {
+                        text: CaptionList.active-badge;
+                        color: Theme.accent;
+                        font-family: Theme.font-technical;
+                        font-size: Theme.fs;
+                        font-weight: Theme.weight-title;
+                        vertical-alignment: center;
+                    }
+                }
+
+                active-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        CaptionList.caret-row = -1;
+                        CaptionList.jump-to-active();
+                    }
                 }
             }
         }
-    }
 
-    HorizontalLayout {
-        spacing: 6px;
-        alignment: start;
-        Button {
-            label: I18n.t("captions.splitAtCursor");
-            glyph: Glyph.split;
-            ghost: true;
-            enabled: CaptionList.caret-row >= 0;
-            clicked => { CaptionList.split(CaptionList.caret-row, CaptionList.caret); }
-        }
-        Button {
-            label: I18n.t("captions.mergeWithNext");
-            glyph: Glyph.merge;
-            ghost: true;
-            clicked => { CaptionList.merge(CaptionList.caret-row); }
-        }
-        Button {
-            label: I18n.t("captions.keyword");
-            ghost: true;
-            enabled: CaptionList.caret-row >= 0;
-            clicked => { CaptionList.keyword(CaptionList.caret-row, CaptionList.caret); }
-        }
-    }
+        // Quick search by text or direct jump by 1-based line number.
+        Rectangle {
+            height: 32px;
+            border-radius: Theme.r;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: search-input.has-focus ? Theme.accent : Theme.line;
 
-    HorizontalLayout {
-        spacing: 6px;
-        alignment: start;
-        Button {
-            label: I18n.t("captions.earlier");
-            glyph: Glyph.chevron-left;
-            ghost: true;
-            clicked => { CaptionList.nudge(-0.1); }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 6px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        glyph: Glyph.search;
+                        size: 13px;
+                        tint: Theme.fg-muted;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    TouchArea {
+                        mouse-cursor: MouseCursor.text;
+                        clicked => { search-input.focus(); }
+                    }
+
+                    if search-input.text == "": Text {
+                        x: 0;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        text: I18n.t("captions.searchPlaceholder");
+                        color: Theme.fg-dim;
+                        font-size: Theme.fs;
+                        overflow: elide;
+                    }
+
+                    search-input := TextInput {
+                        x: 0;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        color: Theme.fg;
+                        font-size: Theme.fs;
+                        single-line: true;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.on-accent;
+                        property <string> external: CaptionList.query;
+                        init => { self.text = self.external; }
+                        changed external => {
+                            if (self.text != self.external) {
+                                self.text = self.external;
+                            }
+                        }
+                        edited => {
+                            CaptionList.caret-row = -1;
+                            CaptionList.query = self.text;
+                            CaptionList.query-changed(self.text);
+                        }
+                        accepted => {
+                            CaptionList.query-submitted(self.text);
+                        }
+                    }
+                }
+
+                if CaptionList.query != "": VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: Theme.r-sm;
+                        background: clear-touch.has-hover ? Theme.field-hover : transparent;
+
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            glyph: Glyph.close;
+                            size: 11px;
+                            tint: Theme.fg-muted;
+                        }
+
+                        clear-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                CaptionList.query = "";
+                                CaptionList.query-changed("");
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Button {
-            label: I18n.t("captions.later");
-            glyph: Glyph.chevron-right;
-            ghost: true;
-            clicked => { CaptionList.nudge(0.1); }
+
+        // Scrollable caption rows container.
+        Rectangle {
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.r;
+            background: Theme.panel;
+            clip: true;
+            height: root.compact
+                ? Math.min(Math.max(list.preferred-height + 2px, 120px), 320px)
+                : Math.min(Math.max(list.preferred-height + 2px, 140px), 520px);
+
+            flick := Flickable {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                content-height: CaptionList.rows.length > 0 ? list.preferred-height : parent.height;
+
+                list := VerticalLayout {
+                    width: flick.width;
+                    spacing: 0px;
+                    for row[index] in CaptionList.rows: CaptionListRow {
+                        caption: row;
+                        index: index;
+                    }
+                }
+
+                if CaptionList.rows.length == 0: VerticalLayout {
+                    width: flick.width;
+                    height: flick.height;
+                    alignment: center;
+
+                    Text {
+                        text: I18n.t("captions.noMatches");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
         }
-        Rectangle { horizontal-stretch: 1; }
-        Button {
-            label: I18n.t("common.delete");
-            glyph: Glyph.trash;
-            ghost: true;
-            danger: true;
-            clicked => { CaptionList.delete(); }
+
+        // Compact footer: pager + jump to playhead + collapsible bulk tools.
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            if CaptionList.show-pager: Button {
+                glyph: Glyph.chevron-left;
+                square: true;
+                ghost: true;
+                enabled: CaptionList.has-prev;
+                clicked => {
+                    CaptionList.caret-row = -1;
+                    flick.content-y = 0px;
+                    CaptionList.prev-page();
+                }
+            }
+            if CaptionList.show-pager: Text {
+                text: CaptionList.page-info;
+                color: Theme.fg-muted;
+                font-family: Theme.font-technical;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+            }
+            if CaptionList.show-pager: Button {
+                glyph: Glyph.chevron-right;
+                square: true;
+                ghost: true;
+                enabled: CaptionList.has-next;
+                clicked => {
+                    CaptionList.caret-row = -1;
+                    flick.content-y = 0px;
+                    CaptionList.next-page();
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                label: I18n.t("captions.atPlayhead");
+                ghost: true;
+                clicked => {
+                    CaptionList.caret-row = -1;
+                    CaptionList.jump-to-playhead();
+                }
+            }
+            Button {
+                label: I18n.t("captions.tools");
+                ghost: !root.show-tools;
+                clicked => { root.show-tools = !root.show-tools; }
+            }
+        }
+
+        // Collapsible bulk find/replace and timing tools.
+        if root.show-tools: VerticalLayout {
+            spacing: 6px;
+            padding-top: 4px;
+
+            Rectangle {
+                height: 1px;
+                background: Theme.line;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Field {
+                    value: CaptionList.find;
+                    placeholder: I18n.t("captions.find");
+                    edited(text) => { CaptionList.find = text; }
+                }
+                Field {
+                    value: CaptionList.with;
+                    placeholder: I18n.t("captions.replaceWith");
+                    edited(text) => { CaptionList.with = text; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button {
+                    label: I18n.t("captions.matchCase");
+                    ghost: !CaptionList.match-case;
+                    clicked => { CaptionList.match-case = !CaptionList.match-case; }
+                }
+                Button {
+                    label: I18n.t("captions.wholeWord");
+                    ghost: !CaptionList.whole-word;
+                    clicked => { CaptionList.whole-word = !CaptionList.whole-word; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    label: I18n.t("captions.replaceAll");
+                    glyph: Glyph.search;
+                    enabled: CaptionList.find != "";
+                    clicked => { CaptionList.replace-all(CaptionList.find, CaptionList.with, CaptionList.match-case, CaptionList.whole-word); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button {
+                    label: I18n.t("captions.splitAtCursor");
+                    glyph: Glyph.split;
+                    ghost: true;
+                    enabled: CaptionList.caret-row >= 0;
+                    clicked => { CaptionList.split(CaptionList.caret-row, CaptionList.caret); }
+                }
+                Button {
+                    label: I18n.t("captions.mergeWithNext");
+                    glyph: Glyph.merge;
+                    ghost: true;
+                    clicked => { CaptionList.merge(CaptionList.caret-row); }
+                }
+                Button {
+                    label: I18n.t("captions.keyword");
+                    ghost: true;
+                    enabled: CaptionList.caret-row >= 0;
+                    clicked => { CaptionList.keyword(CaptionList.caret-row, CaptionList.caret); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button {
+                    label: I18n.t("captions.earlier");
+                    glyph: Glyph.chevron-left;
+                    ghost: true;
+                    clicked => { CaptionList.nudge(-0.1); }
+                }
+                Button {
+                    label: I18n.t("captions.later");
+                    glyph: Glyph.chevron-right;
+                    ghost: true;
+                    clicked => { CaptionList.nudge(0.1); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    label: I18n.t("common.delete");
+                    glyph: Glyph.trash;
+                    ghost: true;
+                    danger: true;
+                    clicked => { CaptionList.delete(); }
+                }
+            }
         }
     }
 }
@@ -632,7 +1017,7 @@ export component CaptionsForm inherits VerticalLayout {
             chose(index) => { root.split-changed(index); }
         }
 
-        if root.with-list && !root.data.running && CaptionList.rows.length > 0: CaptionListSection {}
+        if root.with-list && !root.data.running && CaptionList.total-count > 0: CaptionListSection { compact: true; }
 
         Rectangle {
             height: 1px;

@@ -39,7 +39,12 @@
 //! trim, a ripple speed change, a drop that makes room, a freeze frame)
 //! moves the other lanes' clips after the edit by as much, so what was
 //! placed against the footage stays on its frames. Removing clips with
-//! ripple closes up only the lanes it took clips from.
+//! ripple closes up the lanes it took clips from and, with linkage on,
+//! the caption lanes too; so does a ripple trim of the main lane. A
+//! caption heard in a clip follows its clip; one tied to no clip - a
+//! SubRip file's - loses the time the footage loses: it goes if it lay
+//! wholly inside it, is cut if the stretch runs into it, and moves up by
+//! as much if it comes after.
 
 mod captions;
 mod clips;
@@ -653,6 +658,20 @@ pub enum Command {
         /// Under every other lane.
         bottom: bool,
     },
+    /// `closeGaps`: every gap on a lane closed, each clip after one moved
+    /// up against the clip before it, in the order they stand. On a
+    /// sequence's main lane the first clip comes to zero too, and with the
+    /// sequence's linkage on every other lane's clips move with the gaps
+    /// closed, as a ripple moves them; on any other lane the first clip
+    /// stays where it is and nothing else moves. A lane with no gap is
+    /// nothing.
+    CloseGaps {
+        /// The lane.
+        lane: LaneId,
+        /// Clips left where they are whatever lane they are on, the ripple
+        /// not carrying them: what a drag has just put down.
+        keep: Vec<ItemId>,
+    },
     /// `trimClip`: one edge dragged. The head moves the window with it;
     /// either edge stops at [`MIN_LEN`], at the ends of the source, and,
     /// without ripple, at the clips beside it and at zero.
@@ -981,6 +1000,7 @@ impl Command {
             Command::SetClipVoice { .. } => "Isolate voice",
             Command::AddCutoutStroke { .. } => "Brush cutout",
             Command::MoveClips { .. } | Command::MoveClipsToNewTrack { .. } => "Move clips",
+            Command::CloseGaps { .. } => "Close gaps",
             Command::TrimClip { .. } => "Trim clip",
             Command::SplitClips { .. } => "Split clip",
             Command::DuplicateClips { .. } => "Duplicate",
@@ -1345,6 +1365,7 @@ impl Ed<'_> {
             C::AddCutoutStroke { item, stroke } => self.add_stroke(*item, stroke),
             C::MoveClips { moves } => self.move_clips(moves),
             C::MoveClipsToNewTrack { moves, bottom } => self.move_to_new_lane(moves, *bottom),
+            C::CloseGaps { lane, keep } => self.close_gaps(*lane, keep),
             C::TrimClip {
                 item,
                 edge,

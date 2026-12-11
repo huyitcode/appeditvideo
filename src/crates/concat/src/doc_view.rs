@@ -167,9 +167,56 @@ pub fn items_of(doc: &Model, sequence: SequenceId) -> Vec<(ItemId, &Item)> {
         .collect()
 }
 
+/// A lane's items overlapping `[from, to)` in time order, using the index
+/// in O(log N + K).
+pub fn on_lane_overlapping(doc: &Model, lane: LaneId, from: Tick, to: Tick) -> Vec<(ItemId, &Item)> {
+    doc.items
+        .index()
+        .overlapping(lane, from, to)
+        .into_iter()
+        .filter_map(|(id, _, _)| Some((id, item(doc, id)?)))
+        .collect()
+}
+
+/// Every item of the sequence showing that overlaps `[from, to)`, lane by lane
+/// from the bottom, in O(lanes * log N + K).
+pub fn items_overlapping(doc: &Model, from: Tick, to: Tick) -> Vec<(ItemId, &Item)> {
+    lanes(doc)
+        .into_iter()
+        .flat_map(|lane| on_lane_overlapping(doc, lane, from, to))
+        .collect()
+}
+
+/// Every item of the sequence showing present at `at` (`start <= at < end`),
+/// lane by lane from the bottom, in O(lanes * log N).
+pub fn items_at(doc: &Model, at: Tick) -> Vec<(ItemId, &Item)> {
+    lanes(doc)
+        .into_iter()
+        .filter_map(|lane| {
+            let id = doc.items.index().at(lane, at)?;
+            Some((id, item(doc, id)?))
+        })
+        .collect()
+}
+
 /// Every item of the sequence showing, lane by lane from the bottom.
 pub fn items(doc: &Model) -> Vec<(ItemId, &Item)> {
     showing(doc).map_or_else(Vec::new, |sequence| items_of(doc, sequence))
+}
+
+/// How many items are on the sequence showing. O(1) when the project holds
+/// a single sequence, otherwise sums lane counts without allocating.
+pub fn item_count(doc: &Model) -> usize {
+    if showing(doc).is_none() {
+        return 0;
+    }
+    if doc.sequences.len() <= 1 {
+        return doc.items.len();
+    }
+    lanes(doc)
+        .into_iter()
+        .map(|lane| doc.items.index().on_lane(lane).count())
+        .sum()
 }
 
 /// A file of the bin by its path.
@@ -286,11 +333,12 @@ pub fn flattened(
     })
 }
 
-/// The latest end of anything on the sequence showing: how long it runs.
+/// The latest end of anything on the sequence showing: how long it runs,
+/// queried in O(lanes * log N) from the lane index.
 pub fn duration(doc: &Model) -> Tick {
-    items(doc)
-        .iter()
-        .map(|(_, item)| end(item))
+    lanes(doc)
+        .into_iter()
+        .filter_map(|lane| doc.items.index().last_end(lane))
         .max()
         .unwrap_or(Tick::ZERO)
 }
@@ -811,6 +859,26 @@ pub fn picture_lane(doc: &Model) -> Option<LaneId> {
                 .any(|(_, item)| matches!(kind(doc, item), Kind::Video | Kind::Image))
         })
         .or_else(|| lanes.first().copied())
+}
+
+/// How many gaps `Command::CloseGaps` would close on a lane: the empty
+/// stretches between its clips, and on the main lane - the bottom one -
+/// the one before the first.
+pub fn gaps_on(doc: &Model, lane: LaneId) -> usize {
+    let main = lanes(doc).first() == Some(&lane);
+    let mut on = doc.items.index().on_lane(lane).peekable();
+    let Some(&(_, first, _)) = on.peek() else {
+        return 0;
+    };
+    let mut edge = if main { Tick::ZERO } else { first };
+    let mut gaps = 0;
+    for (_, start, end) in on {
+        if start > edge {
+            gaps += 1;
+        }
+        edge = edge.max(end);
+    }
+    gaps
 }
 
 /// Where a lane's last item ends; zero for an empty lane.

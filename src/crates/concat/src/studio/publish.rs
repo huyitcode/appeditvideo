@@ -286,79 +286,161 @@ impl Studio {
                 .collect(),
         );
 
-        // Only the clips near the view: what the lanes show plus a screen
-        // either side; see `TimelinePane::published_span`.
+        // Only the clips near the view: queried per lane in O(log N + K) from
+        // the document's lane index instead of scanning tens of thousands of
+        // off-screen captions on every frame. When zoomed far out over a dense
+        // caption lane (> 250 captions in view), nearby captions are coalesced
+        // into visual summary blocks so Slint stays at 60 FPS even across a
+        // 20-hour timeline.
+        const MAX_CAPTIONS_IN_VIEW: usize = 250;
+        const TARGET_CAPTION_CLUSTERS: usize = 160;
         let span = self.lanes.published_span();
+        let span_ticks = span.map(|(from, to)| {
+            (
+                doc_view::tick(f64::from((from - 1.0).max(0.0))),
+                doc_view::tick(f64::from((to + 1.0).max(1.0))),
+            )
+        });
         let picked = self
             .selected_transition()
             .is_some()
             .then(|| self.transition_selected.clone())
             .flatten();
-        sync(
-            &models.clips,
-            self.clips()
-                .into_iter()
-                .filter(|(_, clip)| {
-                    crate::panes::timeline::TimelinePane::shows(
+        let selected_set: HashSet<ItemId> = self
+            .selection
+            .iter()
+            .filter_map(|id| doc_view::parse::<ItemId>(id))
+            .collect();
+        let build_clip_data = |id_val: ItemId, clip: &Item, start_override: Option<f32>, dur_override: Option<f32>, count: usize, selected_override: Option<bool>| {
+            let id = id_val.to_string();
+            let kind = self.kind(clip);
+            let wave = if matches!(kind, Kind::Audio | Kind::Video) {
+                self.wave(clip)
+            } else {
+                Default::default()
+            };
+            let marks = self.beat_marks(clip);
+            let text_body: SharedString = if count > 1 {
+                format!("… ({count})").into()
+            } else {
+                doc_view::title(clip)
+                    .map(|text| text.content.as_str())
+                    .unwrap_or_default()
+                    .into()
+            };
+            let name: SharedString = if count > 1 {
+                format!("({count})").into()
+            } else {
+                clip.name.as_str().into()
+            };
+            ClipData {
+                id: id.as_str().into(),
+                name,
+                kind: kind_of(doc, clip),
+                row: self.row_of_lane(clip.lane),
+                start: start_override.unwrap_or_else(|| doc_view::start_s(clip) as f32),
+                duration: dur_override.unwrap_or_else(|| doc_view::len_s(clip) as f32),
+                selected: selected_override.unwrap_or_else(|| selected_set.contains(&id_val)),
+                transition_selected: picked.as_deref() == Some(id.as_str()),
+                fx: doc_view::chain(&clip.effects)
+                    .iter()
+                    .any(|effect| effect.enabled),
+                transition_duration: clip
+                    .cut_in
+                    .as_ref()
+                    .map_or(0.0, |cut| doc_view::len_secs(cut.len) as f32),
+                fade_in: doc_view::dur_secs(clip.sound.fade_in) as f32,
+                fade_out: doc_view::dur_secs(clip.sound.fade_out) as f32,
+                volume: clip.sound.volume.value as f32,
+                text_body,
+                wave: wave.0,
+                wave_from: wave.1,
+                wave_span: wave.2,
+                beats: marks.0,
+                bars: marks.1,
+                has_audio: self.clip_has_sound(clip),
+                strip: self.strip_of(clip),
+            }
+        };
+        let mut visible_clips: Vec<ClipData> = Vec::new();
+        for lane_id in doc_view::lanes(doc) {
+            let is_caption_lane = doc_view::lane(doc, lane_id)
+                .is_some_and(|lane| lane.captions.is_some());
+            let lane_items: Vec<(ItemId, &Item)> = match span_ticks {
+                Some((from_t, to_t)) => doc_view::on_lane_overlapping(doc, lane_id, from_t, to_t),
+                None => doc_view::on_lane(doc, lane_id).collect(),
+            };
+            if is_caption_lane && lane_items.len() > MAX_CAPTIONS_IN_VIEW {
+                // Coalesce dense zoomed-out captions into visual spans so
+                // zooming out to 20 hours renders ~160 blocks instead of 20k.
+                let view_span_s = span
+                    .map(|(a, b)| (b - a).max(1.0))
+                    .unwrap_or_else(|| self.duration().max(1.0));
+                let merge_gap = (view_span_s / TARGET_CAPTION_CLUSTERS as f32)
+                    .max(self.lanes.seconds_per_pixel * 3.0);
+                let mut iter = lane_items.into_iter();
+                if let Some((mut cid, mut cclip)) = iter.next() {
+                    let mut cstart = doc_view::start_s(cclip) as f32;
+                    let mut cend = doc_view::end_s(cclip) as f32;
+                    let mut ccount = 1usize;
+                    let mut csel = selected_set.contains(&cid);
+                    for (id_val, clip) in iter {
+                        let s = doc_view::start_s(clip) as f32;
+                        let e = doc_view::end_s(clip) as f32;
+                        let sel = selected_set.contains(&id_val);
+                        if (s - cend) <= merge_gap
+                            && (e - cstart) <= view_span_s / (TARGET_CAPTION_CLUSTERS as f32 * 0.5)
+                        {
+                            cend = cend.max(e);
+                            ccount += 1;
+                            csel |= sel;
+                        } else {
+                            visible_clips.push(build_clip_data(
+                                cid,
+                                cclip,
+                                Some(cstart),
+                                Some((cend - cstart).max(0.01)),
+                                ccount,
+                                Some(csel),
+                            ));
+                            cid = id_val;
+                            cclip = clip;
+                            cstart = s;
+                            cend = e;
+                            ccount = 1;
+                            csel = sel;
+                        }
+                    }
+                    visible_clips.push(build_clip_data(
+                        cid,
+                        cclip,
+                        Some(cstart),
+                        Some((cend - cstart).max(0.01)),
+                        ccount,
+                        Some(csel),
+                    ));
+                }
+            } else {
+                for (id_val, clip) in lane_items {
+                    if crate::panes::timeline::TimelinePane::shows(
                         span,
                         doc_view::start_s(clip) as f32,
                         doc_view::len_s(clip) as f32,
-                    )
-                })
-                .map(|(id, clip)| {
-                    let kind = self.kind(clip);
-                    let wave = if matches!(kind, Kind::Audio | Kind::Video) {
-                        self.wave(clip)
-                    } else {
-                        Default::default()
-                    };
-                    let marks = self.beat_marks(clip);
-                    ClipData {
-                        id: id.as_str().into(),
-                        name: clip.name.as_str().into(),
-                        kind: kind_of(doc, clip),
-                        row: self.row_of_lane(clip.lane),
-                        start: doc_view::start_s(clip) as f32,
-                        duration: doc_view::len_s(clip) as f32,
-                        selected: self.selection.contains(&id),
-                        transition_selected: picked.as_deref() == Some(id.as_str()),
-                        fx: doc_view::chain(&clip.effects)
-                            .iter()
-                            .any(|effect| effect.enabled),
-                        transition_duration: clip
-                            .cut_in
-                            .as_ref()
-                            .map_or(0.0, |cut| doc_view::len_secs(cut.len) as f32),
-                        fade_in: doc_view::dur_secs(clip.sound.fade_in) as f32,
-                        fade_out: doc_view::dur_secs(clip.sound.fade_out) as f32,
-                        volume: clip.sound.volume.value as f32,
-                        text_body: doc_view::title(clip)
-                            .map(|text| text.content.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                        wave: wave.0,
-                        wave_from: wave.1,
-                        wave_span: wave.2,
-                        beats: marks.0,
-                        bars: marks.1,
-                        has_audio: self.clip_has_sound(clip),
-                        strip: self.strip_of(clip),
+                    ) {
+                        visible_clips.push(build_clip_data(id_val, clip, None, None, 1, None));
                     }
-                })
-                .collect(),
-        );
+                }
+            }
+        }
+        sync(&models.clips, visible_clips);
 
         // What is under the playhead. The topmost picture wins, the way the
         // compositor stacks them: the lanes come bottom first, so the last
-        // one found.
+        // one found. Queried in O(lanes * log N) from the lane index.
         let playhead = doc_view::tick(f64::from(self.playhead));
-        let showing = doc_view::items(doc)
+        let showing = doc_view::items_at(doc, playhead)
             .into_iter()
-            .filter(|(_, clip)| {
-                self.kind(clip).is_visual()
-                    && clip.start <= playhead
-                    && playhead < doc_view::end(clip)
-            })
+            .filter(|(_, clip)| self.kind(clip).is_visual())
             .map(|(_, clip)| clip)
             .last();
         // A picture from the bin on the monitor is shown whatever is under

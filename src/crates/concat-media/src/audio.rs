@@ -19,7 +19,7 @@ use concat_core::time::Rational;
 use ffmpeg_the_third as ffmpeg;
 use ffmpeg_the_third::codec::encoder;
 use ffmpeg_the_third::filter;
-use ffmpeg_the_third::util::channel_layout::ChannelLayout;
+use ffmpeg_the_third::util::channel_layout::{ChannelLayout, ChannelLayoutMask};
 use ffmpeg_the_third::util::format::Sample;
 use ffmpeg_the_third::util::frame::audio::Audio;
 
@@ -404,11 +404,13 @@ impl Heard {
     }
 
     /// The part of `clip` inside the timeline's `[from, to)`, or None when
-    /// none of it is.
+    /// less than half a mix sample overlaps (prevents IEEE-754 boundary dust
+    /// like `4.15 - 3.95 = 0.19999999999999973 < 0.2` from opening a finished
+    /// clip in the next window and injecting a ghost frame).
     fn inside(clip: &AudioClip, from: f64, to: f64) -> Option<Heard> {
         let start = (from - clip.start).max(0.0);
         let end = (to - clip.start).min(clip.duration);
-        (end > start).then_some(Heard {
+        (end - start >= 0.5 / f64::from(MIX_RATE)).then_some(Heard {
             from: start,
             to: end,
             lead: 0.0,
@@ -1024,28 +1026,103 @@ fn mix_into(
             .map_err(|error| ffi::fail("encode", destination, error))?;
         drain(&mut encoder, &mut output, false)?;
     }
-    run_mix(
-        clips,
-        buses,
-        (0.0, duration),
-        mix_format.name(),
-        Some(frame_size),
-        destination,
-        |mixed| {
+
+    let windows = plan_mix_windows(clips, buses, samples);
+    if windows.len() <= 1 {
+        run_mix_exact(
+            clips,
+            buses,
+            (0.0, duration),
+            Some(samples),
+            mix_format.name(),
+            Some(frame_size),
+            destination,
+            |mixed| {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                // The encoder's clock runs on from the silence it was fed.
+                if lead.silence != 0 {
+                    let stamp = mixed.pts().map(|pts| pts + lead.silence);
+                    mixed.set_pts(stamp);
+                }
+                encoder
+                    .send_frame(mixed)
+                    .map_err(|error| ffi::fail("encode", destination, error))?;
+                drain(&mut encoder, &mut output, false)
+            },
+        )?;
+    } else {
+        // Multi-hour or many-clip timeline: mix in sequential windows chosen
+        // preferentially at clean clip boundaries, reblocking samples through
+        // `FrameAccumulator` so the single continuous encoder receives exact
+        // `frame_size`-sample frames with contiguous PTS and zero clicks or
+        // sample drift, while keeping open file descriptors and `adelay` RAM
+        // tightly bounded.
+        log::info!(
+            "audio mix: chunking {} clip(s) across {:.1}s into {} seamless window(s)",
+            clips.len(),
+            duration,
+            windows.len()
+        );
+        let mut accum = FrameAccumulator::new(mix_format, frame_size as usize).ok_or_else(|| {
+            Error::Missing {
+                what: "sample format",
+                name: mix_format.name().to_owned(),
+            }
+        })?;
+        let mut next_pts = lead.silence;
+        for (start_sample, end_sample) in windows {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            // The encoder's clock runs on from the silence it was fed.
-            if lead.silence != 0 {
-                let stamp = mixed.pts().map(|pts| pts + lead.silence);
-                mixed.set_pts(stamp);
+            let chunk_samples = end_sample - start_sample;
+            if chunk_samples <= 0 {
+                continue;
             }
+            let from = start_sample as f64 / f64::from(MIX_RATE);
+            let to = end_sample as f64 / f64::from(MIX_RATE);
+            let active_buses = buses_for_window(buses, from, to);
+            let mut got_samples: i64 = 0;
+            run_mix_exact(
+                clips,
+                &active_buses,
+                (from, to),
+                Some(chunk_samples),
+                mix_format.name(),
+                None,
+                destination,
+                |mixed| {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    got_samples += mixed.samples() as i64;
+                    accum.push(mixed);
+                    accum.drain_full(&mut next_pts, |ready| {
+                        encoder
+                            .send_frame(ready)
+                            .map_err(|error| ffi::fail("encode", destination, error))?;
+                        drain(&mut encoder, &mut output, false)
+                    })
+                },
+            )?;
+            if got_samples < chunk_samples {
+                accum.push_silence((chunk_samples - got_samples) as usize);
+                accum.drain_full(&mut next_pts, |ready| {
+                    encoder
+                        .send_frame(ready)
+                        .map_err(|error| ffi::fail("encode", destination, error))?;
+                    drain(&mut encoder, &mut output, false)
+                })?;
+            }
+        }
+        accum.flush(&mut next_pts, |ready| {
             encoder
-                .send_frame(mixed)
+                .send_frame(ready)
                 .map_err(|error| ffi::fail("encode", destination, error))?;
             drain(&mut encoder, &mut output, false)
-        },
-    )?;
+        })?;
+    }
 
     // Flushed and closed whichever way the mix ended: an m4a without its
     // trailer cannot be opened by the muxer.
@@ -1056,6 +1133,314 @@ fn mix_into(
     output
         .write_trailer()
         .map_err(|error| ffi::fail("write trailer", destination, error))
+}
+
+/// Maximum clips opened in one filtergraph pass before chunking the mix.
+/// Keeps open file handles far below Windows' 512 CRT limit and prevents
+/// FFmpeg's `adelay` from buffering gigabytes of PCM on 20-hour timelines.
+const MAX_CLIPS_PER_CHUNK: usize = 16;
+/// Target minimum chunk length (seconds) when choosing clean clip boundaries
+/// and fallback length when a continuous clip spans the whole timeline.
+const MIX_CHUNK_SECS: f64 = 180.0;
+/// Maximum duration (seconds) a single clean chunk may span when waiting for
+/// a clip boundary (covers episodes up to 15 minutes as one uncut chunk).
+const MIX_MAX_CLEAN_SECS: f64 = 900.0;
+/// Single-pass limit (seconds) when `clips.len() <= MAX_CLIPS_PER_CHUNK`.
+const MIX_SINGLE_PASS_SECS: f64 = 600.0;
+
+/// Partitions `0..total_samples` into consecutive `[start, end)` sample windows.
+/// Prefers boundaries where 0 clips and 0 audible buses strictly cross so
+/// sequential clips (such as 195 episodes) are never split mid-stream.
+fn plan_mix_windows(
+    clips: &[AudioClip],
+    buses: &[AudioBus],
+    total_samples: i64,
+) -> Vec<(i64, i64)> {
+    if total_samples <= 0 {
+        return Vec::new();
+    }
+    let single_limit = (MIX_SINGLE_PASS_SECS * f64::from(MIX_RATE)).round() as i64;
+    if clips.len() <= MAX_CLIPS_PER_CHUNK && total_samples <= single_limit {
+        return vec![(0, total_samples)];
+    }
+
+    let rate = f64::from(MIX_RATE);
+    let target_step = (MIX_CHUNK_SECS * rate).round() as i64;
+    let max_clean_step = (MIX_MAX_CLEAN_SECS * rate).round() as i64;
+    let min_fallback_step = (15.0 * rate).round() as i64;
+
+    let mut clean: Vec<i64> = clips
+        .iter()
+        .map(|c| ((c.start + c.duration) * rate).round() as i64)
+        .filter(|&s| s > 0 && s <= total_samples)
+        .collect();
+    clean.push(total_samples);
+    clean.sort_unstable();
+    clean.dedup();
+    clean.retain(|&s| {
+        if s == total_samples {
+            return true;
+        }
+        let t = s as f64 / rate;
+        let clip_crosses = clips
+            .iter()
+            .any(|c| c.start < t - 1e-4 && c.start + c.duration > t + 1e-4);
+        let bus_crosses = buses
+            .iter()
+            .any(|b| b.audible() && b.start < t - 1e-4 && b.end() > t + 1e-4);
+        !clip_crosses && !bus_crosses
+    });
+
+    let count_overlapping = |start_s: f64, end_s: f64| -> usize {
+        clips
+            .iter()
+            .filter(|c| Heard::inside(c, start_s, end_s).is_some())
+            .count()
+    };
+
+    let mut out = Vec::new();
+    let mut cursor: i64 = 0;
+    while cursor < total_samples {
+        let cur_s = cursor as f64 / rate;
+        let total_s = total_samples as f64 / rate;
+        if total_samples - cursor <= target_step
+            && count_overlapping(cur_s, total_s) <= MAX_CLIPS_PER_CHUNK
+        {
+            out.push((cursor, total_samples));
+            break;
+        }
+
+        let max_end = (cursor + max_clean_step).min(total_samples);
+        let first_idx = clean.partition_point(|&s| s <= cursor);
+        // Prefer the first clean boundary >= target_step whose clip count fits
+        // (keeps each 3–15 min episode as a single uncut chunk with 0 `adelay`),
+        // otherwise the largest clean boundary <= max_end whose clip count fits.
+        let mut chosen: Option<i64> = None;
+        let mut best_under_target: Option<i64> = None;
+        for &b in &clean[first_idx..] {
+            if b > max_end {
+                break;
+            }
+            let n = count_overlapping(cur_s, b as f64 / rate);
+            if n > MAX_CLIPS_PER_CHUNK {
+                break;
+            }
+            if b >= cursor + target_step {
+                chosen = Some(b);
+                break;
+            }
+            best_under_target = Some(b);
+        }
+        let next = chosen.or(best_under_target).unwrap_or_else(|| {
+            // No clean boundary available (e.g. a continuous 20h music bed):
+            // fall back to a time cut <= target_step keeping open clips bounded.
+            let mut step = target_step.min(total_samples - cursor);
+            while step > min_fallback_step
+                && count_overlapping(cur_s, (cursor + step) as f64 / rate) > MAX_CLIPS_PER_CHUNK
+            {
+                step /= 2;
+            }
+            (cursor + step.max(1)).min(total_samples)
+        });
+        out.push((cursor, next));
+        cursor = next;
+    }
+    out
+}
+
+/// Filters and trims `buses` to the chunk window `[from, to)` so buses before
+/// `from` never ghost onto later chunks.
+fn buses_for_window(buses: &[AudioBus], from: f64, to: f64) -> Vec<AudioBus> {
+    buses
+        .iter()
+        .filter(|b| b.audible() && b.end() > from && b.start < to)
+        .map(|b| {
+            let mut b = b.clone();
+            if b.start < from {
+                let cut = from - b.start;
+                b.start = from;
+                b.duration = (b.duration - cut).max(0.0);
+                b.fade_in = (b.fade_in - cut).max(0.0);
+            }
+            if b.end() > to {
+                let tail = b.end() - to;
+                b.fade_out = (b.fade_out - tail).max(0.0);
+            }
+            b
+        })
+        .collect()
+}
+
+/// Reblocks variable-sized mixed frames from sequential windows into exact
+/// `frame_size`-sample frames with contiguous PTS for AAC/Opus/PCM encoders.
+struct FrameAccumulator {
+    format: Sample,
+    frame_size: usize,
+    buf: SampleBuf,
+}
+
+enum SampleBuf {
+    Packed {
+        bytes_per_sample: usize,
+        data: Vec<u8>,
+        read: usize,
+    },
+    PlanarF32 {
+        left: Vec<f32>,
+        right: Vec<f32>,
+        read: usize,
+    },
+}
+
+impl FrameAccumulator {
+    fn new(format: Sample, frame_size: usize) -> Option<Self> {
+        use ffmpeg::util::format::sample::Type;
+        let buf = match format {
+            Sample::I16(Type::Packed) => SampleBuf::Packed {
+                bytes_per_sample: 4,
+                data: Vec::new(),
+                read: 0,
+            },
+            Sample::F32(Type::Packed) => SampleBuf::Packed {
+                bytes_per_sample: 8,
+                data: Vec::new(),
+                read: 0,
+            },
+            Sample::F32(Type::Planar) => SampleBuf::PlanarF32 {
+                left: Vec::new(),
+                right: Vec::new(),
+                read: 0,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            format,
+            frame_size: frame_size.max(1),
+            buf,
+        })
+    }
+
+    fn buffered_samples(&self) -> usize {
+        match &self.buf {
+            SampleBuf::Packed {
+                bytes_per_sample,
+                data,
+                read,
+            } => (data.len() - *read) / *bytes_per_sample,
+            SampleBuf::PlanarF32 { left, read, .. } => left.len() - *read,
+        }
+    }
+
+    fn push(&mut self, frame: &Audio) {
+        let count = frame.samples();
+        if count == 0 {
+            return;
+        }
+        match &mut self.buf {
+            SampleBuf::Packed {
+                bytes_per_sample,
+                data,
+                ..
+            } => {
+                let bytes = count * *bytes_per_sample;
+                let src = frame.data(0);
+                data.extend_from_slice(&src[..bytes.min(src.len())]);
+            }
+            SampleBuf::PlanarF32 { left, right, .. } => {
+                left.extend_from_slice(&frame.plane::<f32>(0)[..count]);
+                right.extend_from_slice(&frame.plane::<f32>(1)[..count]);
+            }
+        }
+    }
+
+    fn push_silence(&mut self, samples: usize) {
+        if samples == 0 {
+            return;
+        }
+        match &mut self.buf {
+            SampleBuf::Packed {
+                bytes_per_sample,
+                data,
+                ..
+            } => {
+                data.resize(data.len() + samples * *bytes_per_sample, 0);
+            }
+            SampleBuf::PlanarF32 { left, right, .. } => {
+                left.resize(left.len() + samples, 0.0);
+                right.resize(right.len() + samples, 0.0);
+            }
+        }
+    }
+
+    fn take_frame(&mut self, count: usize, pts: i64) -> Audio {
+        let mut out = Audio::new(self.format, count, ChannelLayoutMask::STEREO);
+        out.set_ch_layout(ChannelLayout::STEREO);
+        out.set_rate(MIX_RATE);
+        out.set_pts(Some(pts));
+        match &mut self.buf {
+            SampleBuf::Packed {
+                bytes_per_sample,
+                data,
+                read,
+            } => {
+                let bytes = count * *bytes_per_sample;
+                let end = *read + bytes;
+                out.data_mut(0)[..bytes].copy_from_slice(&data[*read..end]);
+                *read = end;
+                if *read == data.len() {
+                    data.clear();
+                    *read = 0;
+                } else if *read >= 65_536 && *read * 2 >= data.len() {
+                    data.drain(..*read);
+                    *read = 0;
+                }
+            }
+            SampleBuf::PlanarF32 { left, right, read } => {
+                let end = *read + count;
+                out.plane_mut::<f32>(0)[..count].copy_from_slice(&left[*read..end]);
+                out.plane_mut::<f32>(1)[..count].copy_from_slice(&right[*read..end]);
+                *read = end;
+                if *read == left.len() {
+                    left.clear();
+                    right.clear();
+                    *read = 0;
+                } else if *read >= 16_384 && *read * 2 >= left.len() {
+                    left.drain(..*read);
+                    right.drain(..*read);
+                    *read = 0;
+                }
+            }
+        }
+        out
+    }
+
+    fn drain_full(
+        &mut self,
+        next_pts: &mut i64,
+        mut emit: impl FnMut(&mut Audio) -> Result<()>,
+    ) -> Result<()> {
+        while self.buffered_samples() >= self.frame_size {
+            let mut frame = self.take_frame(self.frame_size, *next_pts);
+            *next_pts += self.frame_size as i64;
+            emit(&mut frame)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        next_pts: &mut i64,
+        mut emit: impl FnMut(&mut Audio) -> Result<()>,
+    ) -> Result<()> {
+        self.drain_full(next_pts, &mut emit)?;
+        let rem = self.buffered_samples();
+        if rem > 0 {
+            let mut frame = self.take_frame(rem, *next_pts);
+            *next_pts += rem as i64;
+            emit(&mut frame)?;
+        }
+        Ok(())
+    }
 }
 
 /// The mix of the timeline's `[from, to)` - every clip inside it, cut at
@@ -1107,6 +1492,19 @@ fn run_mix(
     clips: &[AudioClip],
     buses: &[AudioBus],
     window: (f64, f64),
+    format: &str,
+    frame_size: Option<u32>,
+    destination: &Path,
+    take: impl FnMut(&mut Audio) -> Result<()>,
+) -> Result<()> {
+    run_mix_exact(clips, buses, window, None, format, frame_size, destination, take)
+}
+
+fn run_mix_exact(
+    clips: &[AudioClip],
+    buses: &[AudioBus],
+    window: (f64, f64),
+    exact_samples: Option<i64>,
     format: &str,
     frame_size: Option<u32>,
     destination: &Path,
@@ -1299,7 +1697,8 @@ fn run_mix(
     // timestamps are not to be trusted for the cut - `amix` drops them once
     // an input ends early - so the count of what has been taken is the
     // whole of the decision, and the last frame is shortened to land on it.
-    let total_samples = ((to - from).max(0.0) * f64::from(MIX_RATE)).round() as i64;
+    let total_samples = exact_samples
+        .unwrap_or_else(|| ((to - from).max(0.0) * f64::from(MIX_RATE)).round() as i64);
     let mut written_samples: i64 = 0;
 
     // Feed the sources round-robin and drain the sink after every push, so
@@ -1351,20 +1750,25 @@ fn run_mix(
             }
             match input.next()? {
                 Some(mut frame) => {
-                    let frame_samples = frame.samples() as i64;
-                    // Our continuous PTS: whatever the source's timestamp
-                    // series does from here on cannot move this frame out
-                    // of its place in the mix.
-                    frame.set_pts(Some(input.samples_sent));
                     // Stop feeding this input once we've sent its clip's
                     // worth. The graph pads the rest with silence, and the
                     // sink loop above ends the mix at the timeline's end.
-                    if input.samples_sent >= input.clip_samples {
+                    let remaining = input.clip_samples - input.samples_sent;
+                    if remaining <= 0 {
                         let mut context = graph.get(&input.label).expect("source exists");
                         let _ = context.source().flush();
                         input.done = true;
                         continue;
                     }
+                    let mut frame_samples = frame.samples() as i64;
+                    if frame_samples > remaining {
+                        frame.set_samples(remaining as usize);
+                        frame_samples = remaining;
+                    }
+                    // Our continuous PTS: whatever the source's timestamp
+                    // series does from here on cannot move this frame out
+                    // of its place in the mix.
+                    frame.set_pts(Some(input.samples_sent));
                     // Scope the add call so its borrow ends before the flush.
                     let added = {
                         let mut context = graph.get(&input.label).expect("source exists");
@@ -1373,7 +1777,12 @@ fn run_mix(
                     input.samples_sent += frame_samples;
                     let mut context = graph.get(&input.label).expect("source exists");
                     match added {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if input.samples_sent >= input.clip_samples {
+                                let _ = context.source().flush();
+                                input.done = true;
+                            }
+                        }
                         // The graph closed this input's slot - its trim ran
                         // out or the mix ended while a frame was in flight.
                         // Take what it got and end the input gracefully
@@ -2568,5 +2977,92 @@ mod tests {
         ] {
             assert!(validate_chain(good).is_ok(), "{good:?} should be fine");
         }
+    }
+
+    #[test]
+    fn mix_window_planner_splits_sequential_episodes_cleanly_at_cuts() {
+        // 195 sequential 5-minute episodes (16.25 hours total).
+        let episodes: Vec<AudioClip> = (0..195)
+            .map(|i| {
+                let mut c = clip("ep.mp4");
+                c.start = (i * 300) as f64;
+                c.duration = 300.0;
+                c
+            })
+            .collect();
+        let total = 195 * 300 * i64::from(MIX_RATE);
+        let windows = plan_mix_windows(&episodes, &[], total);
+        // Each 5-minute episode lands cleanly as 1 window -> 195 windows,
+        // zero episodes split mid-stream, zero gaps or overlaps.
+        assert_eq!(windows.len(), 195);
+        assert_eq!(windows.first().unwrap().0, 0);
+        assert_eq!(windows.last().unwrap().1, total);
+        for pair in windows.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+    }
+
+    #[test]
+    fn chunked_audio_mix_matches_single_pass_across_20_clips_and_silence_gap() {
+        let dir = std::env::temp_dir().join(format!("concat-chunk-mix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let source = dir.join("tone.wav");
+        tone_wav(&source, 0.4);
+        // 20 short clips (> MAX_CLIPS_PER_CHUNK = 16) with a silence gap in
+        // the middle so chunked mixing exercises multi-window reblocking and
+        // exact sample counting across both WAV and AAC/M4A.
+        let clips: Vec<AudioClip> = (0..20)
+            .map(|i| {
+                let mut c = clip("tone.wav");
+                c.path = source.clone();
+                // Leave a 0.2s silence gap after clip 9.
+                let gap = if i >= 10 { 0.2 } else { 0.0 };
+                c.start = i as f64 * 0.25 + gap;
+                c.duration = 0.2;
+                c
+            })
+            .collect();
+        let duration = 20.0 * 0.25 + 0.2;
+        let expected_samples = (duration * f64::from(MIX_RATE)).round() as usize;
+
+        let wav_out = dir.join("chunked.wav");
+        mix_to_file(&clips, duration, &wav_out).expect("chunked WAV mix");
+        let m4a_out = dir.join("chunked.m4a");
+        mix_to_file(&clips, duration, &m4a_out).expect("chunked M4A mix");
+
+        // Compare chunked WAV sample-for-sample against single-pass `mix_pcm`.
+        let reference = left(&clips, &[], 0.0, duration);
+        let mut actual_wav = Vec::new();
+        {
+            use crate::samples::{AudioDecoder, AudioOptions};
+            let mut dec = AudioDecoder::open(&wav_out, &AudioOptions::default()).expect("open wav");
+            while let Some(samples) = dec.next_i16().expect("read wav") {
+                actual_wav.extend(samples.iter().step_by(2).copied());
+            }
+        }
+        assert_eq!(actual_wav.len(), expected_samples);
+        assert_eq!(reference.len(), expected_samples);
+        let max_diff = worst(&reference, &actual_wav, 0.0, duration);
+        assert!(
+            max_diff <= 1,
+            "chunked WAV differed from single-pass by {max_diff} LSB"
+        );
+
+        // Verify M4A decoded length matches expected duration cleanly.
+        let mut actual_m4a = 0usize;
+        {
+            use crate::samples::{AudioDecoder, AudioOptions};
+            let mut dec = AudioDecoder::open(&m4a_out, &AudioOptions::default()).expect("open m4a");
+            while let Some(samples) = dec.next_i16().expect("read m4a") {
+                actual_m4a += samples.len() / 2;
+            }
+        }
+        let drift = actual_m4a.abs_diff(expected_samples);
+        assert!(
+            drift <= 2048,
+            "chunked M4A sample count {actual_m4a} drifted from {expected_samples} by {drift}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

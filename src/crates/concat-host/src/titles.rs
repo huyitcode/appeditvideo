@@ -119,6 +119,9 @@ struct Art {
 /// The title painter and its cache.
 pub struct Titles {
     dir: PathBuf,
+    /// Set once `dir` is known to exist, avoiding thousands of redundant
+    /// `create_dir_all` calls when painting 20,000+ subtitles for export.
+    dir_ready: AtomicBool,
     /// Where the caption styles' sample cards are kept.
     previews: PathBuf,
     /// The system's faces plus the project's files, loaded once each.
@@ -263,9 +266,21 @@ impl Titles {
     pub fn new(dirs: &AppDirs) -> Titles {
         let dir = dirs.data.join("titles");
         sweep(&dir, TITLES_KEPT);
+        Self::with_dir(dir, dirs.data.join("caption-previews"))
+    }
+
+    /// A painter for an export worker: keeps every already-cached title PNG
+    /// on disk without sweeping, so resuming a 20,000-caption export reuses
+    /// all previously painted subtitles immediately.
+    pub fn new_for_export(dirs: &AppDirs) -> Titles {
+        Self::with_dir(dirs.data.join("titles"), dirs.data.join("caption-previews"))
+    }
+
+    fn with_dir(dir: PathBuf, previews: PathBuf) -> Titles {
         Titles {
             dir,
-            previews: dirs.data.join("caption-previews"),
+            dir_ready: AtomicBool::new(false),
+            previews,
             fonts: Mutex::new(None),
             loaded_files: Mutex::new(HashSet::new()),
             memo: Mutex::new(HashMap::new()),
@@ -281,7 +296,7 @@ impl Titles {
     /// each, for a `width` × `height` frame. One that fails to paint is left
     /// out and said once on stderr; the rest of the edit still renders.
     pub fn clips(&self, project: &Model, width: u32, height: u32) -> Vec<TitleClip> {
-        self.clips_with(project, width, height, false, true, None)
+        self.clips_with(project, width, height, false, true, None, None, None)
             .unwrap_or_default()
             .0
     }
@@ -297,8 +312,32 @@ impl Titles {
         height: u32,
         cancel: &AtomicBool,
     ) -> Option<Vec<TitleClip>> {
-        self.clips_with(project, width, height, false, true, Some(cancel))
+        self.clips_with(project, width, height, false, true, Some(cancel), None, None)
             .map(|(clips, _)| clips)
+    }
+
+    /// [`Titles::clips_unless`] reporting `(done, total)` as missing titles
+    /// are painted, so a 20,000-subtitle export shows real progress and keeps
+    /// the worker watchdog alive.
+    pub fn clips_unless_progress(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Option<Vec<TitleClip>> {
+        self.clips_with(
+            project,
+            width,
+            height,
+            false,
+            true,
+            Some(cancel),
+            None,
+            Some(on_progress),
+        )
+        .map(|(clips, _)| clips)
     }
 
     /// [`Titles::clips`] without painting: the titles painted already, and
@@ -307,7 +346,7 @@ impl Titles {
     /// and paints what is missing on a thread of its own, drawing what is
     /// there meanwhile.
     pub fn ready(&self, project: &Model, width: u32, height: u32) -> (Vec<TitleClip>, bool) {
-        self.clips_with(project, width, height, false, false, None)
+        self.clips_with(project, width, height, false, false, None, None, None)
             .unwrap_or_default()
     }
 
@@ -318,7 +357,7 @@ impl Titles {
     /// touches the disk, which is what makes a drag smooth: a PNG per
     /// pointer step, encoded, written and decoded again, was the lag.
     pub fn clips_live(&self, project: &Model, width: u32, height: u32) -> Vec<TitleClip> {
-        self.clips_with(project, width, height, true, true, None)
+        self.clips_with(project, width, height, true, true, None, None, None)
             .unwrap_or_default()
             .0
     }
@@ -326,9 +365,36 @@ impl Titles {
     /// [`Titles::clips_live`] without painting: the titles painted in
     /// memory already, and whether that is every one - what a window draws
     /// while [`Titles::paint_live_all`] paints the rest off its thread.
+    /// Every title on the timeline whose painting in memory is ready already,
+    /// and whether that is every one - what a window draws while
+    /// [`Titles::paint_live_all`] paints the rest off its thread.
     pub fn ready_live(&self, project: &Model, width: u32, height: u32) -> (Vec<TitleClip>, bool) {
-        self.clips_with(project, width, height, true, false, None)
+        self.clips_with(project, width, height, true, false, None, None, None)
             .unwrap_or_default()
+    }
+
+    /// Like [`Titles::ready_live`], but limited to titles overlapping
+    /// `[from, to)` via the lane index in O(log N + K), so a timeline with
+    /// tens of thousands of captions only touches the ones near the playhead.
+    pub fn ready_live_in(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        from: concat_doc::Tick,
+        to: concat_doc::Tick,
+    ) -> (Vec<TitleClip>, bool) {
+        self.clips_with(
+            project,
+            width,
+            height,
+            true,
+            false,
+            None,
+            Some((from, to)),
+            None,
+        )
+        .unwrap_or_default()
     }
 
     /// For a change in flight: [`Titles::clips_live`] when `most` titles or
@@ -343,27 +409,80 @@ impl Titles {
         height: u32,
         most: usize,
     ) -> (Vec<TitleClip>, bool) {
+        self.clips_live_within_opt(project, width, height, most, None)
+    }
+
+    /// Windowed variant of [`Titles::clips_live_within`], considering only
+    /// titles overlapping `[from, to)`.
+    pub fn clips_live_within_in(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        most: usize,
+        from: concat_doc::Tick,
+        to: concat_doc::Tick,
+    ) -> (Vec<TitleClip>, bool) {
+        self.clips_live_within_opt(project, width, height, most, Some((from, to)))
+    }
+
+    fn clips_live_within_opt(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        most: usize,
+        window: Option<(concat_doc::Tick, concat_doc::Tick)>,
+    ) -> (Vec<TitleClip>, bool) {
         let missing = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen = HashSet::new();
-            keys_of(project, width, height)
+            keys_of_in(project, width, height, window)
                 .into_iter()
                 .flatten()
                 .filter(|(key, _)| seen.insert(*key) && !live.has(*key))
                 .count()
         };
         if missing <= most {
-            (self.clips_live(project, width, height), true)
+            (
+                self.clips_with(project, width, height, true, true, None, window, None)
+                    .map_or_else(Vec::new, |(clips, _)| clips),
+                true,
+            )
         } else {
-            self.ready_live(project, width, height)
+            self.clips_with(project, width, height, true, false, None, window, None)
+                .unwrap_or_default()
         }
     }
 
     /// Paints in memory every title on the timeline not painted there yet,
     /// on every core: the work [`Titles::ready_live`] leaves.
     pub fn paint_live_all(&self, project: &Model, width: u32, height: u32) {
-        let keys = keys_of(project, width, height);
-        self.paint_ahead(project, width, height, true, &keys, &|| false);
+        self.paint_live_opt(project, width, height, None);
+    }
+
+    /// Paints in memory every title overlapping `[from, to)` not painted
+    /// there yet: the work [`Titles::ready_live_in`] leaves.
+    pub fn paint_live_in(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        from: concat_doc::Tick,
+        to: concat_doc::Tick,
+    ) {
+        self.paint_live_opt(project, width, height, Some((from, to)));
+    }
+
+    fn paint_live_opt(
+        &self,
+        project: &Model,
+        width: u32,
+        height: u32,
+        window: Option<(concat_doc::Tick, concat_doc::Tick)>,
+    ) {
+        let keys = keys_of_in(project, width, height, window);
+        self.paint_ahead(project, width, height, true, &keys, &|| false, None);
         // One alone is left to the pass by paint_ahead; paint it here.
         for (key, painting) in keys.into_iter().flatten() {
             if !self.live.lock().unwrap_or_else(|e| e.into_inner()).has(key) {
@@ -551,14 +670,16 @@ impl Titles {
         live: bool,
         paint: bool,
         cancel: Option<&AtomicBool>,
+        window: Option<(concat_doc::Tick, concat_doc::Tick)>,
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Option<(Vec<TitleClip>, bool)> {
         let stopped = || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
         if live {
             self.live.lock().unwrap_or_else(|e| e.into_inner()).begin();
         }
-        let keys = keys_of(project, width, height);
+        let keys = keys_of_in(project, width, height, window);
         if paint {
-            self.paint_ahead(project, width, height, live, &keys, &stopped);
+            self.paint_ahead(project, width, height, live, &keys, &stopped, on_progress);
         }
         if stopped() {
             return None;
@@ -573,7 +694,7 @@ impl Titles {
             .view
             .showing
             .map_or(0, |sequence| project.lanes.index().of(sequence).count());
-        for (placed, key) in placed(project).into_iter().zip(keys) {
+        for (placed, key) in placed_in(project, window).into_iter().zip(keys) {
             let Placed {
                 id,
                 item: clip,
@@ -889,7 +1010,10 @@ impl Titles {
             Painting::Shape(style) => concat_text::render_shape(&shape_style(style), width, height)
                 .map_err(|error| error.to_string())?,
         };
-        std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
+        if !self.dir_ready.load(Ordering::Relaxed) {
+            std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
+            self.dir_ready.store(true, Ordering::Relaxed);
+        }
         std::fs::write(&png, &rendered.png).map_err(|error| error.to_string())?;
         let art = Art {
             block: (rendered.block_width, rendered.block_height),
@@ -941,42 +1065,62 @@ impl Titles {
         live: bool,
         keys: &[Option<(u64, Painting<'_>)>],
         stopped: &(dyn Fn() -> bool + Sync),
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) {
         let mut seen = HashSet::new();
-        let todo: Vec<(u64, Painting<'_>)> = keys
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|(key, _)| seen.insert(*key))
-            .filter(|(key, _)| {
-                if live {
-                    self.live_painting(*key).is_none()
-                } else {
-                    // Painted this session is enough to leave it to the
-                    // pass, which looks for its file anyway: one look on
-                    // the disk a title, not two.
-                    !self
-                        .memo
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(key)
-                        && self.kept_painting(*key, width, height).is_none()
-                }
-            })
-            .collect();
+        let mut todo: Vec<(u64, Painting<'_>)> = Vec::new();
+        for &(key, painting) in keys.iter().flatten() {
+            if stopped() {
+                return;
+            }
+            if !seen.insert(key) {
+                continue;
+            }
+            let missing = if live {
+                self.live_painting(key).is_none()
+            } else {
+                // Painted this session is enough to leave it to the
+                // pass, which looks for its file anyway: one look on
+                // the disk a title, not two.
+                !self
+                    .memo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key)
+                    && self.kept_painting(key, width, height).is_none()
+            };
+            if missing {
+                todo.push((key, painting));
+            }
+        }
         // One alone paints on this thread, in the pass, as it always did.
         if todo.len() < 2 {
             return;
         }
+        if !live && !self.dir_ready.load(Ordering::Relaxed) && std::fs::create_dir_all(&self.dir).is_ok() {
+            self.dir_ready.store(true, Ordering::Relaxed);
+        }
+        // Cap worker threads at 16 to avoid NTFS directory-lock contention
+        // when writing tens of thousands of caption PNGs on high-core CPUs.
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
+            .min(16)
             .min(todo.len());
         let mut held = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
         let fonts: &Fonts = self.fonts_for(project, &mut held);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let total = todo.len();
+        if let Some(report) = on_progress.as_deref_mut() {
+            report(0, total);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let want_progress = on_progress.is_some();
+        let (next, done, todo) = (&next, &done, &todo);
         std::thread::scope(|scope| {
             for _ in 0..threads {
-                scope.spawn(|| {
+                let tx = tx.clone();
+                scope.spawn(move || {
                     loop {
                         if stopped() {
                             return;
@@ -994,8 +1138,20 @@ impl Titles {
                             self.paint_kept(fonts, key, painting, width, height)
                                 .map(|_| ())
                         };
+                        if want_progress {
+                            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(32) || n == total {
+                                let _ = tx.send(n);
+                            }
+                        }
                     }
                 });
+            }
+            drop(tx);
+            if let Some(report) = on_progress.as_deref_mut() {
+                for n in rx {
+                    report(n, total);
+                }
             }
         });
     }
@@ -1030,8 +1186,13 @@ impl Titles {
 /// Each clip's key and painting, in the timeline's order - `None` for a
 /// clip that is neither a title nor a shape - so a pass names each once.
 /// A clip with no style of its own is painted in `plain`.
-fn keys_of(project: &Model, width: u32, height: u32) -> Vec<Option<(u64, Painting<'_>)>> {
-    placed(project)
+fn keys_of_in(
+    project: &Model,
+    width: u32,
+    height: u32,
+    window: Option<(concat_doc::Tick, concat_doc::Tick)>,
+) -> Vec<Option<(u64, Painting<'_>)>> {
+    placed_in(project, window)
         .into_iter()
         .map(|placed| {
             let painting = match (&placed.item.content, placed.word) {
@@ -1138,7 +1299,15 @@ fn word_parts(item: &Item, title: &Title, tint: Option<Color>) -> Vec<WordPart> 
 /// Every item of the sequence showing, lane by lane from the bottom and in
 /// time order on each: the order the flattener lists them in. A title
 /// drawn a word at a time is there once a word, in order.
+#[cfg_attr(not(test), allow(dead_code))]
 fn placed(model: &Model) -> Vec<Placed<'_>> {
+    placed_in(model, None)
+}
+
+fn placed_in(
+    model: &Model,
+    window: Option<(concat_doc::Tick, concat_doc::Tick)>,
+) -> Vec<Placed<'_>> {
     let Some(sequence) = model.view.showing else {
         return Vec::new();
     };
@@ -1148,7 +1317,11 @@ fn placed(model: &Model) -> Vec<Placed<'_>> {
         // The captions along the lane that take a variety's colours in
         // turn, counted, and the colour the one before took.
         let (mut varied, mut before) = (0usize, None);
-        for (id, _, _) in model.items.index().on_lane(lane_id) {
+        let entries: Vec<(ItemId, concat_doc::Tick, concat_doc::Tick)> = match window {
+            Some((from, to)) => model.items.index().overlapping(lane_id, from, to),
+            None => model.items.index().on_lane(lane_id).collect(),
+        };
+        for (id, _, _) in entries {
             if let Some(item) = model.items.get(id) {
                 let item = item.as_ref();
                 let parts = match &item.content {

@@ -153,6 +153,9 @@ export component Seat inherits Rectangle {
             }
             remove(id) => { Editor.media-remove(id); }
             remove-selected => { Editor.media-remove-selected(); }
+            select-all => { Editor.media-select-all(); }
+            clear-selection => { Editor.media-clear-selection(); }
+            add-selected => { Editor.media-add-selected(); }
             activate(id) => { Editor.media-activate(id); }
             context(id) => { Editor.media-context(id); }
             menu-items: Editor.menu-items;

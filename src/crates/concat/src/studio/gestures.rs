@@ -308,8 +308,37 @@ impl Studio {
                 // https://github.com/jub0t/Concat/issues/247
                 if moved_any(&moves, |id| doc_view::item(self.committed(), id)) {
                     let ids: Vec<ItemId> = moves.iter().map(|wanted| wanted.item).collect();
+                    // Auto ripple: clips that left the main lane, or came
+                    // onto it, leave it packed - the gap they left is
+                    // closed behind them, as a delete's and a trim's are.
+                    let main = doc_view::lanes(self.committed()).first().copied();
+                    let touches_main = main.is_some_and(|main| {
+                        moves.iter().any(|wanted| {
+                            wanted.lane == Some(main)
+                                || doc_view::item(self.committed(), wanted.item)
+                                    .is_some_and(|item| item.lane == main)
+                        })
+                    });
                     let command =
                         doc_view::sweep_strays(&self.document, Command::MoveClips { moves }, &ids);
+                    let command = match main {
+                        Some(lane)
+                            if touches_main
+                                && self.prefs.magnetic()
+                                && !self.lane_locked(lane) =>
+                        {
+                            Command::Batch {
+                                commands: vec![
+                                    command,
+                                    Command::CloseGaps {
+                                        lane,
+                                        keep: ids.clone(),
+                                    },
+                                ],
+                            }
+                        }
+                        _ => command,
+                    };
                     self.apply(command);
                 }
             }

@@ -20,6 +20,11 @@ impl Studio {
         &self.document
     }
 
+    /// Monotonic counter bumped on every document change or project switch.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Takes the session's snapshot again, after anything that changed it.
     pub(super) fn refresh_document(&mut self) {
         self.document = self
@@ -288,12 +293,16 @@ impl Studio {
     /// clip's start, so an end never met the next clip (reported on
     /// Reddit), and a group could snap to where its own clips had been.
     pub fn snap_shift(&self, edges: &[f32], threshold: f32, moving: &[&str]) -> f32 {
-        if !self.lanes.snap {
+        if !self.lanes.snap || edges.is_empty() {
             return 0.0;
         }
         let mut targets = vec![0.0, self.playhead];
         let moving: Vec<ItemId> = moving.iter().filter_map(|id| doc_view::parse(id)).collect();
-        for (id, item) in doc_view::items(self.doc()) {
+        let lo = edges.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = edges.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let from = doc_view::tick(f64::from((lo - threshold - 1.0).max(0.0)));
+        let to = doc_view::tick(f64::from((hi + threshold + 1.0).max(1.0)));
+        for (id, item) in doc_view::items_overlapping(self.doc(), from, to) {
             if moving.contains(&id) {
                 continue;
             }
@@ -327,13 +336,16 @@ impl Studio {
         if !self.prefs.playhead_snaps() {
             return time;
         }
-        let edges = doc_view::items(self.doc())
+        let pull = PLAYHEAD_PULL_PIXELS * self.lanes.seconds_per_pixel;
+        let from = doc_view::tick(f64::from((time - pull - 1.0).max(0.0)));
+        let to = doc_view::tick(f64::from((time + pull + 1.0).max(1.0)));
+        let edges = doc_view::items_overlapping(self.doc(), from, to)
             .into_iter()
             .flat_map(|(_, item)| [doc_view::start_s(item) as f32, doc_view::end_s(item) as f32]);
         let beats = self.timeline_beats().into_iter().map(|beat| beat as f32);
         scrub_lands(
             time,
-            PLAYHEAD_PULL_PIXELS * self.lanes.seconds_per_pixel,
+            pull,
             std::iter::once(0.0)
                 .chain(edges)
                 .chain(beats)
@@ -360,7 +372,9 @@ impl Studio {
         consider(0.0);
         consider(self.playhead);
         let exclude: Option<ItemId> = doc_view::parse(exclude);
-        for (id, item) in doc_view::items(self.doc()) {
+        let from = doc_view::tick(f64::from((time - threshold - 1.0).max(0.0)));
+        let to = doc_view::tick(f64::from((time + threshold + 1.0).max(1.0)));
+        for (id, item) in doc_view::items_overlapping(self.doc(), from, to) {
             if Some(id) == exclude {
                 continue;
             }
@@ -520,8 +534,12 @@ impl Studio {
         self.dirty = true;
         self.revision += 1;
         self.assign_media_rows();
-        let survivors: HashSet<String> = self.clips().into_iter().map(|(id, _)| id).collect();
-        self.selection.retain(|id| survivors.contains(id));
+        let doc = self.echo.as_ref().unwrap_or(&self.document);
+        let showing = doc_view::showing(doc);
+        self.selection.retain(|id| {
+            doc_view::item_by(doc, id)
+                .is_some_and(|item| doc_view::sequence_of(doc, item) == showing)
+        });
         self.schedule_autosave();
         self.sync_audio();
         self.request_media_art();

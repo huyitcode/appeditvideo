@@ -339,6 +339,13 @@ impl ItemIndex {
         on_lane_in(&self.by_lane, lane)
     }
 
+    /// The end tick of the last item on a lane, in O(log N). Because items
+    /// on a lane never overlap, the last item by start tick also ends last.
+    pub fn last_end(&self, lane: LaneId) -> Option<Tick> {
+        let ((on, _, _), end) = self.by_lane.before(&(lane, Tick::MAX, highest::<ItemId>()))?;
+        (*on == lane).then_some(*end)
+    }
+
     /// The item on a lane that starts last before a key of the index:
     /// for the checks, which walk a lane from a place.
     pub(crate) fn before(

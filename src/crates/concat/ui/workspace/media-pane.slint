@@ -59,6 +59,10 @@ export struct MediaItemData {
     /// once it is there, or for a file that gets none. Until then a scrub
     /// over it reads the file itself and lags; see concat_host::proxy.
     preparing: float,
+    /// Some clip of the timeline is cut from this file: the card says
+    /// "Added", so a person working down a long bin sees at a glance what
+    /// is already laid down and what is not.
+    placed: bool,
 }
 
 export struct TemplateCardData {
@@ -421,6 +425,7 @@ component ImportButton inherits Rectangle {
 
 export component MediaCard inherits Rectangle {
     in property <MediaItemData> item;
+    in property <bool> select-mode;
 
     /// Faded while it is in the air, so the ghost on the timeline reads as
     /// this card moved rather than as a second copy of it.
@@ -579,13 +584,53 @@ export component MediaCard inherits Rectangle {
                     }
                 }
 
+                // Already on the timeline: "Added", bottom left, on its own
+                // scrim like the duration opposite it.
+                if root.item.placed: Rectangle {
+                    x: 4px;
+                    y: parent.height - self.height - 4px;
+                    width: added.width + 7px;
+                    height: added.height + 2px;
+                    border-radius: Theme.r-xs;
+                    background: Theme.scrim;
+
+                    added := Text {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        text: I18n.t("mediaPane.added");
+                        color: Theme.accent;
+                        font-size: Theme.fs-xs;
+                        font-weight: 600;
+                    }
+                }
+
+                // Selection checkmark badge top-left when selected or in multi-select mode.
+                if root.item.selected || root.select-mode: Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: root.item.selected ? Theme.accent : Theme.scrim;
+                    border-width: root.item.selected ? 0px : 1px;
+                    border-color: Theme.line-strong;
+
+                    if root.item.selected: Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        glyph: Glyph.check;
+                        size: 11px;
+                        tint: Theme.on-accent;
+                    }
+                }
+
                 // Its scrub copy being written.
                 // Until it is there a scrub over the file reads the file itself
                 // and lags behind the hand, so the card says so, with how far
                 // it has got - a line along the foot of the tile, and the words
                 // on the scrim top left, where nothing else of the card sits.
                 if root.item.preparing >= 0: Rectangle {
-                    x: 4px;
+                    x: (root.item.selected || root.select-mode) ? 26px : 4px;
                     y: 4px;
                     width: preparing.width + 7px;
                     height: preparing.height + 2px;
@@ -704,6 +749,14 @@ component MediaGrid inherits Rectangle {
     /// timeline has this for free: its lanes run the width of the pane and
     /// most of one is empty. This is the bin's version of that empty lane.
     in property <length> page-floor;
+    /// When true, dragging anywhere over the cards sweeps a selection box
+    /// instead of starting a timeline drag, and clicking toggles a card.
+    in property <bool> select-mode;
+    /// Visible scroll window inside this grid, for auto-scrolling during a
+    /// marquee sweep across long media lists.
+    in property <length> view-top;
+    in property <length> view-height;
+    callback request-scroll(delta: length);
 
     callback clicked(id: int, toggle: bool, range: bool);
     callback activated(id: int);
@@ -739,12 +792,14 @@ component MediaGrid inherits Rectangle {
     callback band-selected(columns: int, from-col: int, to-col: int,
         from-row: int, to-row: int, additive: bool);
 
+    property <length> pad-x: 10px;
     property <length> gap: 8px;
     property <length> min-card: 88px;
+    property <length> inner-w: Math.max(1px, root.width - 2 * root.pad-x);
 
     property <int> cols: Math.max(1,
-        Math.floor((root.width + root.gap) / (root.min-card + root.gap)));
-    property <length> card-w: (root.width - (root.cols - 1) * root.gap) / root.cols;
+        Math.floor((root.inner-w + root.gap) / (root.min-card + root.gap)));
+    property <length> card-w: (root.inner-w - (root.cols - 1) * root.gap) / root.cols;
     /// thumbnail + the 4px gap + one line of label
     property <length> card-h: root.card-w * 9 / 16 + 4px + 14px;
     property <int> rows: Math.ceil(root.items.length / root.cols);
@@ -757,6 +812,30 @@ component MediaGrid inherits Rectangle {
 
     height: Math.max(root.cards-h, root.page-floor);
 
+    property <bool> band-drawing;
+    property <bool> band-additive;
+    property <bool> band-shift;
+    property <length> band-from-x;
+    property <length> band-from-y;
+    property <length> band-to-x;
+    property <length> band-to-y;
+
+    // Auto-scroll when sweeping a selection box near the top or bottom edge.
+    auto-scroll-timer := Timer {
+        interval: 24ms;
+        running: root.band-drawing && root.view-height > 0px;
+        triggered => {
+            if (root.band-to-y > root.view-top + root.view-height - 36px
+                && root.view-top + root.view-height < root.height) {
+                root.request-scroll(-18px);
+                root.band-to-y = Math.min(root.height, root.band-to-y + 18px);
+            } else if (root.band-to-y < root.view-top + 36px && root.view-top > 0px) {
+                root.request-scroll(18px);
+                root.band-to-y = Math.max(0px, root.band-to-y - 18px);
+            }
+        }
+    }
+
     // Which cards a band's edges touch. The grid is arithmetic, so there is no
     // need to ask every card for its rect and test them one by one: an edge
     // maps straight to a column, and the four answers are the block. The
@@ -764,10 +843,10 @@ component MediaGrid inherits Rectangle {
     // band that stops exactly on a gutter catches neither of the cards it
     // runs between.
     pure function first-col(edge: length) -> int {
-        return Math.max(0, Math.floor((edge - root.card-w) / root.col-pitch) + 1);
+        return Math.max(0, Math.floor((edge - root.pad-x - root.card-w) / root.col-pitch) + 1);
     }
     pure function last-col(edge: length) -> int {
-        return Math.min(root.cols - 1, Math.ceil(edge / root.col-pitch) - 1);
+        return Math.min(root.cols - 1, Math.ceil((edge - root.pad-x) / root.col-pitch) - 1);
     }
     pure function first-row(edge: length) -> int {
         return Math.max(0, Math.floor((edge - root.card-h) / root.row-pitch) + 1);
@@ -775,70 +854,62 @@ component MediaGrid inherits Rectangle {
     pure function last-row(edge: length) -> int {
         return Math.min(root.rows - 1, Math.ceil(edge / root.row-pitch) - 1);
     }
+    pure function hit-index(px: length, py: length) -> int {
+        if (px < root.pad-x || py < 0px) { return -1; }
+        if (Math.floor((px - root.pad-x) / root.col-pitch) >= root.cols) { return -1; }
+        if (px - root.pad-x - Math.floor((px - root.pad-x) / root.col-pitch) * root.col-pitch > root.card-w) { return -1; }
+        if (py - Math.floor(py / root.row-pitch) * root.row-pitch > root.card-h) { return -1; }
+        return Math.floor(py / root.row-pitch) * root.cols + Math.floor((px - root.pad-x) / root.col-pitch);
+    }
 
-    // Pressing the background drags a selection band. Declared first, so the
-    // cards take their own presses and what is left to press is the gutter
-    // between them.
-    //
-    // Committed on release rather than as it sweeps — the timeline's band is
-    // the same gesture in the same window and does the same, for the reason
-    // written there: selecting live looks busy and makes a mistaken sweep hard
-    // to back out of. It also keeps the bin off the pointer-rate path, which
-    // it has no cheap publish for: re-deriving the selection on every move
-    // would mean republishing the whole list at pointer rate.
-    //
-    // A press that never moves closes an empty band, which is a click on empty
-    // space and clears the selection — the same event doing the same job, so
-    // there is no second handler that could disagree with this one about what
-    // a press on the background means.
-    //
-    // It fills the root, which is why `page-floor` exists: the surface this
-    // gesture is made on is the grid's box, and a box drawn tight around the
-    // cards has nothing in it but seams.
+    // Pressing the background drags a selection band. Declared first, so in
+    // normal mode the cards take their own presses and the margins/gutters
+    // start a band.
     band := TouchArea {
-        property <bool> drawing;
-        property <bool> additive;
-        property <length> from-x;
-        property <length> from-y;
-        property <length> to-x;
-        property <length> to-y;
-
         pointer-event(event) => {
+            if (event.button != PointerEventButton.left && event.kind == PointerEventKind.down) {
+                return;
+            }
             if (event.kind == PointerEventKind.down) {
                 root.pressed();
-                self.additive = event.modifiers.shift;
-                self.from-x = self.mouse-x;
-                self.from-y = self.mouse-y;
-                self.to-x = self.mouse-x;
-                self.to-y = self.mouse-y;
-                self.drawing = true;
+                root.band-shift = event.modifiers.shift;
+                root.band-additive = event.modifiers.shift
+                    || event.modifiers.control || event.modifiers.meta;
+                root.band-from-x = self.mouse-x;
+                root.band-from-y = self.mouse-y;
+                root.band-to-x = self.mouse-x;
+                root.band-to-y = self.mouse-y;
+                root.band-drawing = true;
             } else if (event.kind == PointerEventKind.up
                 || event.kind == PointerEventKind.cancel) {
-                if (self.drawing) {
-                    self.drawing = false;
+                if (root.band-drawing) {
+                    root.band-drawing = false;
                     root.band-selected(
                         root.cols,
-                        root.first-col(Math.min(self.from-x, self.to-x)),
-                        root.last-col(Math.max(self.from-x, self.to-x)),
-                        root.first-row(Math.min(self.from-y, self.to-y)),
-                        root.last-row(Math.max(self.from-y, self.to-y)),
-                        self.additive);
+                        root.first-col(Math.min(root.band-from-x, root.band-to-x)),
+                        root.last-col(Math.max(root.band-from-x, root.band-to-x)),
+                        root.first-row(Math.min(root.band-from-y, root.band-to-y)),
+                        root.last-row(Math.max(root.band-from-y, root.band-to-y)),
+                        root.band-additive);
                 }
             }
         }
 
         moved => {
-            self.to-x = self.mouse-x;
-            self.to-y = self.mouse-y;
+            if (root.band-drawing) {
+                root.band-to-x = self.mouse-x;
+                root.band-to-y = self.mouse-y;
+            }
         }
     }
 
     for entry[index] in root.items: MediaCard {
-        x: Math.mod(index, root.cols) * (root.card-w + root.gap);
+        x: root.pad-x + Math.mod(index, root.cols) * (root.card-w + root.gap);
         y: Math.floor(index / root.cols) * (root.card-h + root.gap);
         width: root.card-w;
         height: root.card-h;
         item: entry;
+        select-mode: root.select-mode;
 
         clicked(toggle, range) => {
             root.clicked(entry.id, toggle, range);
@@ -860,14 +931,77 @@ component MediaGrid inherits Rectangle {
         }
     }
 
+    // In select-mode, this sits above all cards so you can drag-select a box
+    // starting right on top of any video thumbnail (and tap a card to toggle).
+    if root.select-mode: select-overlay := TouchArea {
+        mouse-cursor: crosshair;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right) {
+                if (event.kind == PointerEventKind.up) {
+                    if (root.hit-index(self.mouse-x, self.mouse-y) >= 0
+                        && root.hit-index(self.mouse-x, self.mouse-y) < root.items.length) {
+                        menu.request-x = self.mouse-x;
+                        menu.request-y = self.mouse-y;
+                        root.asked = true;
+                        root.context(root.items[root.hit-index(self.mouse-x, self.mouse-y)].id);
+                    }
+                }
+                return;
+            }
+            if (event.kind == PointerEventKind.down) {
+                root.pressed();
+                root.band-shift = event.modifiers.shift;
+                root.band-additive = event.modifiers.shift
+                    || event.modifiers.control || event.modifiers.meta;
+                root.band-from-x = self.mouse-x;
+                root.band-from-y = self.mouse-y;
+                root.band-to-x = self.mouse-x;
+                root.band-to-y = self.mouse-y;
+                root.band-drawing = true;
+            } else if (event.kind == PointerEventKind.up
+                || event.kind == PointerEventKind.cancel) {
+                if (root.band-drawing) {
+                    root.band-drawing = false;
+                    if (Math.abs(root.band-to-x - root.band-from-x) < 5px
+                        && Math.abs(root.band-to-y - root.band-from-y) < 5px) {
+                        if (root.hit-index(root.band-from-x, root.band-from-y) >= 0
+                            && root.hit-index(root.band-from-x, root.band-from-y) < root.items.length) {
+                            root.clicked(
+                                root.items[root.hit-index(root.band-from-x, root.band-from-y)].id,
+                                !root.band-shift,
+                                root.band-shift);
+                        } else {
+                            root.band-selected(root.cols, 1, 0, 1, 0, root.band-additive);
+                        }
+                    } else {
+                        root.band-selected(
+                            root.cols,
+                            root.first-col(Math.min(root.band-from-x, root.band-to-x)),
+                            root.last-col(Math.max(root.band-from-x, root.band-to-x)),
+                            root.first-row(Math.min(root.band-from-y, root.band-to-y)),
+                            root.last-row(Math.max(root.band-from-y, root.band-to-y)),
+                            root.band-additive);
+                    }
+                }
+            }
+        }
+
+        moved => {
+            if (root.band-drawing) {
+                root.band-to-x = self.mouse-x;
+                root.band-to-y = self.mouse-y;
+            }
+        }
+    }
+
     // The band being drawn, declared last so it lies over the cards it is
     // closing on. Same wash and same edge as the timeline's: one gesture, one
     // look, wherever in the window it is made.
-    if band.drawing: Rectangle {
-        x: Math.min(band.from-x, band.to-x);
-        y: Math.min(band.from-y, band.to-y);
-        width: Math.max(band.from-x, band.to-x) - Math.min(band.from-x, band.to-x);
-        height: Math.max(band.from-y, band.to-y) - Math.min(band.from-y, band.to-y);
+    if root.band-drawing: Rectangle {
+        x: Math.min(root.band-from-x, root.band-to-x);
+        y: Math.min(root.band-from-y, root.band-to-y);
+        width: Math.max(root.band-from-x, root.band-to-x) - Math.min(root.band-from-x, root.band-to-x);
+        height: Math.max(root.band-from-y, root.band-to-y) - Math.min(root.band-from-y, root.band-to-y);
         background: Theme.accent-soft;
         border-width: 1px;
         border-color: Theme.accent;
@@ -1623,6 +1757,13 @@ export component MediaPane inherits Rectangle {
         from-row: int, to-row: int, additive: bool);
     callback remove(id: int);
     callback remove-selected();
+    callback select-all();
+    callback clear-selection();
+    callback add-selected();
+    /// Multi-select marquee mode: drag anywhere on the cards to box-select.
+    property <bool> select-mode: false;
+    property <bool> show-selection-bar:
+        root.selected-count > 1 || (root.select-mode && root.items.length > 0);
     /// double-clicked: place it on the timeline at the playhead
     callback activate(id: int);
     /// right-clicked: the card's menu, filled by Rust; see MediaGrid.context
@@ -2330,6 +2471,49 @@ export component MediaPane inherits Rectangle {
                         busy: root.importing;
                         clicked => { root.import-media(); }
                     }
+                    // Multi-select toggle: lets the user sweep a selection box
+                    // directly across cards in a crowded bin.
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: Theme.h;
+                        width: ms-row.preferred-width + 16px;
+                        border-radius: Theme.r;
+                        background: root.select-mode ? Theme.accent-soft
+                            : ms-ta.has-hover ? Theme.field-hover
+                            : Theme.field;
+                        border-width: 1px;
+                        border-color: root.select-mode ? Theme.accent
+                            : ms-ta.has-hover ? Theme.line-strong
+                            : Theme.line;
+
+                        ms-row := HorizontalLayout {
+                            x: 8px;
+                            y: 0;
+                            height: parent.height;
+                            spacing: 5px;
+                            alignment: center;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    glyph: Glyph.mask-rectangle;
+                                    size: 13px;
+                                    tint: root.select-mode ? Theme.accent : Theme.fg-muted;
+                                }
+                            }
+                            Text {
+                                text: I18n.t("mediaPane.multiSelect");
+                                color: root.select-mode ? Theme.accent : Theme.fg;
+                                font-size: Theme.fs-sm;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        ms-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-mode = !root.select-mode; }
+                        }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                     // Sort, and sort only: narrowing the bin by kind is the
                     // sidebar's, where each kind carries its count and the
@@ -2351,9 +2535,9 @@ export component MediaPane inherits Rectangle {
                     }
                 }
 
-                // Only worth a row when a multiple selection exists — one
-                // selected card is deleted from the card itself.
-                if root.tab == 0 && root.selected-count > 1: HorizontalLayout {
+                // Selection bar: shown when multiple cards are selected, or
+                // while multi-select mode is active so actions stay one click away.
+                if root.tab == 0 && root.show-selection-bar: HorizontalLayout {
                     padding-left: 8px;
                     padding-right: 8px;
                     padding-bottom: 8px;
@@ -2366,11 +2550,11 @@ export component MediaPane inherits Rectangle {
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 4px;
-                            spacing: 8px;
+                            spacing: 4px;
 
                             Text {
                                 horizontal-stretch: 1;
-                                text: "\{root.selected-count} selected";
+                                text: I18n.t1("mediaPane.selectedCount", root.selected-count);
                                 color: Theme.fg-muted;
                                 font-size: Theme.fs-sm;
                                 vertical-alignment: center;
@@ -2380,7 +2564,79 @@ export component MediaPane inherits Rectangle {
                             VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: wipe.width + 16px;
+                                    width: all-lbl.width + 12px;
+                                    height: 20px;
+                                    border-radius: Theme.r-xs;
+                                    background: all-ta.has-hover ? Theme.field-hover
+                                        : Colors.transparent;
+
+                                    all-lbl := Text {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        text: I18n.t("mediaPane.selectAll");
+                                        color: Theme.fg;
+                                        font-size: Theme.fs-sm;
+                                    }
+
+                                    all-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.select-all(); }
+                                    }
+                                }
+                            }
+
+                            if root.selected-count > 0: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: add-lbl.width + 14px;
+                                    height: 20px;
+                                    border-radius: Theme.r-xs;
+                                    background: add-ta.has-hover ? Theme.accent-hover
+                                        : Theme.accent;
+
+                                    add-lbl := Text {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        text: I18n.t("mediaPane.addToTimeline");
+                                        color: Theme.on-accent;
+                                        font-size: Theme.fs-sm;
+                                    }
+
+                                    add-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.add-selected(); }
+                                    }
+                                }
+                            }
+
+                            if root.selected-count > 0: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: clr-lbl.width + 12px;
+                                    height: 20px;
+                                    border-radius: Theme.r-xs;
+                                    background: clr-ta.has-hover ? Theme.field-hover
+                                        : Colors.transparent;
+
+                                    clr-lbl := Text {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        text: I18n.t("mediaPane.clearSelection");
+                                        color: Theme.fg-muted;
+                                        font-size: Theme.fs-sm;
+                                    }
+
+                                    clr-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.clear-selection(); }
+                                    }
+                                }
+                            }
+
+                            if root.selected-count > 0: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: wipe.width + 12px;
                                     height: 20px;
                                     border-radius: Theme.r-xs;
                                     background: bin.has-hover ? Theme.danger-soft
@@ -2416,21 +2672,24 @@ export component MediaPane inherits Rectangle {
                 }
 
                 if root.tab == 0 && root.items.length > 0: HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
                     padding-bottom: 8px;
 
                     MediaGrid {
                         horizontal-stretch: 1;
                         items: root.items;
+                        select-mode: root.select-mode;
                         // Whatever the page has left after the rows above it:
-                        // the import row is 8 + 36 + 8, the delete strip 28
-                        // and its own 8, and this row keeps 8 under itself.
-                        // Counted rather than measured, because reading a
-                        // sibling's laid-out height from inside the layout
-                        // that assigns it is a binding loop waiting to happen.
+                        // the import row is 8 + 28 + 8 = 44 (52 max), the
+                        // selection strip 28 + 8 = 36, and 8px bottom padding.
                         page-floor: Math.max(0px, pages.height - 52px
-                            - (root.selected-count > 1 ? 36px : 0px) - 8px);
+                            - (root.show-selection-bar ? 36px : 0px) - 8px);
+                        view-top: Math.max(0px, -pages.at - 44px
+                            - (root.show-selection-bar ? 36px : 0px));
+                        view-height: pages.height;
+                        request-scroll(delta) => {
+                            pages.offset = Math.max(-pages.overflow,
+                                Math.min(0px, pages.at + delta));
+                        }
 
                         menu-items: root.menu-items;
                         menu-height: root.menu-height;

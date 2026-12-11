@@ -39,6 +39,9 @@ impl Studio {
             "delete-left" => self.delete_to_playhead(PlayheadSide::Left),
             "delete-right" => self.delete_to_playhead(PlayheadSide::Right),
             "select-all" => self.select_all(),
+            // The tray's Pack clips: every gap on the selected clip's lane
+            // closed, or on the main lane with nothing selected.
+            "close-gaps" => self.close_gaps(),
             // The phone's way out of the clip tools: nothing selected, the
             // way a press on an empty lane leaves it.
             "deselect" => {
